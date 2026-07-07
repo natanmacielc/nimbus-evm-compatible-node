@@ -1,0 +1,133 @@
+//! HTTP JSON-RPC 2.0 server exposing the node's `eth_*` methods.
+//!
+//! A single `POST /` endpoint accepts JSON-RPC 2.0 request objects, dispatches
+//! by method name, and returns spec-shaped result or error responses. The
+//! envelope is parsed by hand (rather than via a framework) so malformed input
+//! maps precisely to the reserved `-32700`/`-32600` codes.
+//!
+//! Concurrency: reads hit shared storage directly; the one mutating method
+//! (`eth_sendRawTransaction`) serializes behind a single async write lock so
+//! two submissions can't mine conflicting blocks at the same height. Batch
+//! requests are out of scope (documented in the README).
+
+pub mod encode;
+pub mod error;
+pub mod methods;
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+use crate::chain::Chain;
+use error::RpcError;
+
+/// Shared state handed to every request handler.
+///
+/// Cloned per request by axum (both fields are `Arc`s, so cloning is cheap and
+/// all clones observe the same chain and share the same write lock).
+#[derive(Clone)]
+pub struct AppState {
+    /// The node's chain state machine.
+    pub chain: Arc<Chain>,
+    /// Serializes the mutating path (mining) to a single writer at a time.
+    pub write_lock: Arc<Mutex<()>>,
+}
+
+impl AppState {
+    /// Wrap a chain in fresh RPC state.
+    pub fn new(chain: Arc<Chain>) -> Self {
+        Self {
+            chain,
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+/// A parsed JSON-RPC 2.0 request object.
+///
+/// `params` and `id` default to null so requests that omit them still parse;
+/// the spec allows missing `params`, and we echo whatever `id` we were given
+/// (including null) back on the response.
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[serde(default)]
+    jsonrpc: String,
+    method: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    id: Value,
+}
+
+/// Build the axum router for the RPC service.
+pub fn router(state: AppState) -> Router {
+    Router::new().route("/", post(handle)).with_state(state)
+}
+
+/// Bind nothing new; serve the router on an already-bound listener.
+///
+/// Taking a pre-bound [`TcpListener`] lets callers (and tests) choose the port
+/// — including an ephemeral `:0` — and know the address before serving starts.
+pub async fn serve(chain: Arc<Chain>, listener: TcpListener) -> std::io::Result<()> {
+    axum::serve(listener, router(AppState::new(chain))).await
+}
+
+/// Axum entry point: parse the envelope, dispatch, and wrap the outcome.
+///
+/// The body is read as raw bytes and parsed here (not via `Json<...>`
+/// extraction) so a JSON syntax error becomes a `-32700` JSON-RPC error with a
+/// `200 OK` envelope, as clients expect, rather than a bare `400`.
+async fn handle(State(state): State<AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let request: JsonRpcRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return Json(error_response(Value::Null, RpcError::parse_error())),
+    };
+
+    // The only structural requirement we enforce: a 2.0 request declares so.
+    if request.jsonrpc != "2.0" {
+        return Json(error_response(
+            request.id,
+            RpcError::invalid_request("jsonrpc field must be exactly \"2.0\""),
+        ));
+    }
+
+    let id = request.id.clone();
+    match dispatch(&state, &request.method, &request.params).await {
+        Ok(result) => Json(success_response(id, result)),
+        Err(err) => Json(error_response(id, err)),
+    }
+}
+
+/// Route a method name to its handler.
+async fn dispatch(state: &AppState, method: &str, params: &Value) -> Result<Value, RpcError> {
+    match method {
+        "eth_sendRawTransaction" => methods::send_raw_transaction(state, params).await,
+        "eth_getBlockByNumber" => methods::get_block_by_number(state, params).await,
+        "eth_getBlockByHash" => methods::get_block_by_hash(state, params).await,
+        "eth_getTransactionReceipt" => methods::get_transaction_receipt(state, params).await,
+        "eth_getBalance" => methods::get_balance(state, params).await,
+        "eth_call" => methods::call(state, params).await,
+        other => Err(RpcError::method_not_found(other)),
+    }
+}
+
+/// Build a JSON-RPC 2.0 success envelope.
+fn success_response(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+/// Build a JSON-RPC 2.0 error envelope.
+fn error_response(id: Value, err: RpcError) -> Value {
+    let mut error = json!({ "code": err.code, "message": err.message });
+    if let Some(data) = err.data {
+        error["data"] = data;
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": error })
+}

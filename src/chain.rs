@@ -184,6 +184,23 @@ impl Chain {
         Ok(exec.tx_hash)
     }
 
+    /// Build the block environment for a read-only `eth_call`, evaluated on top
+    /// of the current chain tip.
+    ///
+    /// A call doesn't produce a block, so it reuses the tip's height and
+    /// timestamp rather than inventing a new block — it observes the same state
+    /// a client sees as "latest".
+    pub fn latest_context(&self) -> Result<BlockContext, NodeError> {
+        let tip = self.tip()?;
+        Ok(BlockContext {
+            number: tip.header.number,
+            timestamp: tip.header.timestamp,
+            beneficiary: COINBASE,
+            gas_limit: BLOCK_GAS_LIMIT,
+            basefee: 0,
+        })
+    }
+
     /// Fetch the current chain tip, erroring if the chain is in a broken state
     /// (a latest pointer with no corresponding block).
     fn tip(&self) -> Result<StoredBlock, NodeError> {

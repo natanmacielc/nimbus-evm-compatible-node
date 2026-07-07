@@ -1,0 +1,181 @@
+//! JSON encoders producing Ethereum-JSON-RPC-shaped responses.
+//!
+//! The node stores compact, internal record types (see
+//! [`crate::storage::types`]); the wire format the spec demands is different and
+//! hex-heavy. Rather than construct alloy's large generic RPC types, we build
+//! the response objects directly here, which keeps full control over the exact
+//! field set and the spec's two distinct hex conventions:
+//!
+//! - **Quantities** (numbers) are minimal-length hex: `0x0`, `0x1a`, no leading
+//!   zeros. Built with [`quantity`] and friends.
+//! - **Data** (hashes, addresses, byte strings) are fixed-length hex and are
+//!   produced by the alloy types' own `serde` implementations via [`json!`].
+//!
+//! Fixed-width block-header fields we do not meaningfully compute in this node
+//! (state/receipts/transactions roots) are serialized straight from the stored
+//! header's defaults, so the shape is spec-valid even where the value is nominal.
+
+use alloy_consensus::TxEnvelope;
+use alloy_consensus::transaction::Transaction;
+use alloy_eips::eip2718::Decodable2718;
+use alloy_primitives::{Bloom, Log, U256};
+use serde_json::{Value, json};
+
+use crate::rpc::error::RpcError;
+use crate::storage::Storage;
+use crate::storage::types::{StoredBlock, StoredReceipt, StoredTx};
+
+/// Encode a `u64` as a minimal-length JSON-RPC quantity string.
+pub fn quantity(n: u64) -> Value {
+    Value::String(format!("0x{n:x}"))
+}
+
+/// Encode a `u128` as a minimal-length JSON-RPC quantity string.
+pub fn quantity_u128(n: u128) -> Value {
+    Value::String(format!("0x{n:x}"))
+}
+
+/// Encode a [`U256`] as a minimal-length JSON-RPC quantity string.
+pub fn quantity_u256(n: U256) -> Value {
+    Value::String(format!("0x{n:x}"))
+}
+
+/// Serialize a block to the `eth_getBlockBy*` response shape.
+///
+/// When `full` is set, the `transactions` array holds full transaction objects;
+/// otherwise it holds their hashes, per the `fullTransactions` flag in the spec.
+pub fn block_to_json(
+    block: &StoredBlock,
+    full: bool,
+    storage: &Storage,
+) -> Result<Value, RpcError> {
+    let header = &block.header;
+    let hash = header.hash_slow();
+
+    let transactions = if full {
+        let mut objects = Vec::with_capacity(block.tx_hashes.len());
+        for tx_hash in &block.tx_hashes {
+            if let Some(tx) = storage.get_tx(tx_hash)? {
+                objects.push(tx_to_json(&tx)?);
+            }
+        }
+        Value::Array(objects)
+    } else {
+        Value::Array(block.tx_hashes.iter().map(|h| json!(h)).collect())
+    };
+
+    Ok(json!({
+        "number": quantity(header.number),
+        "hash": hash,
+        "parentHash": header.parent_hash,
+        "nonce": header.nonce,
+        "sha3Uncles": header.ommers_hash,
+        "logsBloom": header.logs_bloom,
+        "transactionsRoot": header.transactions_root,
+        "stateRoot": header.state_root,
+        "receiptsRoot": header.receipts_root,
+        "miner": header.beneficiary,
+        "difficulty": quantity_u256(header.difficulty),
+        "totalDifficulty": "0x0",
+        "extraData": header.extra_data,
+        "size": "0x0",
+        "gasLimit": quantity(header.gas_limit),
+        "gasUsed": quantity(header.gas_used),
+        "timestamp": quantity(header.timestamp),
+        "baseFeePerGas": header.base_fee_per_gas.map(quantity),
+        "transactions": transactions,
+        "uncles": [],
+    }))
+}
+
+/// Serialize a stored transaction to the `eth_getBlockBy*` full-transaction
+/// object shape.
+///
+/// Fields are recovered by decoding the canonical raw bytes; the signature
+/// components (`v`/`r`/`s`) are omitted deliberately — no required flow in this
+/// node consumes them, and their absence is documented as a scope decision.
+pub fn tx_to_json(tx: &StoredTx) -> Result<Value, RpcError> {
+    let envelope = TxEnvelope::decode_2718(&mut tx.raw.as_ref())
+        .map_err(|e| RpcError::internal(format!("stored tx failed to decode: {e}")))?;
+
+    Ok(json!({
+        "hash": tx.hash,
+        "nonce": quantity(envelope.nonce()),
+        "blockHash": tx.block_hash,
+        "blockNumber": quantity(tx.block_number),
+        "transactionIndex": quantity(tx.tx_index),
+        "from": tx.sender,
+        "to": envelope.to(),
+        "value": quantity_u256(envelope.value()),
+        "gas": quantity(envelope.gas_limit()),
+        "gasPrice": quantity_u128(envelope.effective_gas_price(Some(0))),
+        "input": envelope.input(),
+        "chainId": envelope.chain_id().map(quantity),
+        "type": quantity(envelope.tx_type() as u64),
+    }))
+}
+
+/// Serialize a receipt to the `eth_getTransactionReceipt` response shape.
+pub fn receipt_to_json(receipt: &StoredReceipt, storage: &Storage) -> Result<Value, RpcError> {
+    // effectiveGasPrice isn't stored on the receipt; recover it from the tx.
+    let effective_gas_price = match storage.get_tx(&receipt.tx_hash)? {
+        Some(tx) => TxEnvelope::decode_2718(&mut tx.raw.as_ref())
+            .map(|e| e.effective_gas_price(Some(0)))
+            .unwrap_or(0),
+        None => 0,
+    };
+
+    let logs: Vec<Value> = receipt
+        .logs
+        .iter()
+        .enumerate()
+        .map(|(index, log)| log_to_json(log, receipt, index as u64))
+        .collect();
+
+    Ok(json!({
+        "transactionHash": receipt.tx_hash,
+        "transactionIndex": quantity(receipt.tx_index),
+        "blockHash": receipt.block_hash,
+        "blockNumber": quantity(receipt.block_number),
+        "from": receipt.from,
+        "to": receipt.to,
+        "cumulativeGasUsed": quantity(receipt.cumulative_gas_used),
+        "gasUsed": quantity(receipt.gas_used),
+        "contractAddress": receipt.contract_address,
+        "logs": logs,
+        "logsBloom": logs_bloom(&receipt.logs),
+        "status": if receipt.status { "0x1" } else { "0x0" },
+        "type": "0x0",
+        "effectiveGasPrice": quantity_u128(effective_gas_price),
+    }))
+}
+
+/// Serialize a single log entry with its positional block/transaction context.
+fn log_to_json(log: &Log, receipt: &StoredReceipt, log_index: u64) -> Value {
+    json!({
+        "address": log.address,
+        "topics": log.topics(),
+        "data": log.data.data,
+        "blockHash": receipt.block_hash,
+        "blockNumber": quantity(receipt.block_number),
+        "transactionHash": receipt.tx_hash,
+        "transactionIndex": quantity(receipt.tx_index),
+        "logIndex": quantity(log_index),
+        "removed": false,
+    })
+}
+
+/// Compute the 256-byte logs bloom filter over a receipt's logs.
+///
+/// Uses the same m3-2048 scheme as Ethereum receipts so the value is real
+/// rather than a placeholder, even though this node doesn't serve log filters.
+fn logs_bloom(logs: &[Log]) -> Bloom {
+    let mut bloom = Bloom::default();
+    for log in logs {
+        bloom.m3_2048(log.address.as_slice());
+        for topic in log.topics() {
+            bloom.m3_2048(topic.as_slice());
+        }
+    }
+    bloom
+}

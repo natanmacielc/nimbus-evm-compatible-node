@@ -19,4 +19,5 @@ tokio = { version = "1", features = ["full"] }
 [dev-dependencies]
 alloy-signer = "2.1.1"
 alloy-signer-local = "2.1.1"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tempfile = "3"
