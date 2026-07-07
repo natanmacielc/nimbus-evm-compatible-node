@@ -8,14 +8,15 @@ Summary of the full quality gate across all phases:
 | Gate | Command | Result |
 |------|---------|--------|
 | Build | `cargo build` | ✅ compiles |
-| Unit + integration tests | `cargo test` | ✅ **12 passed, 0 failed** |
+| Unit + integration tests | `cargo test` | ✅ **18 passed, 0 failed** |
 | Formatting | `cargo fmt --check` | ✅ no diffs |
 | Lint | `cargo clippy --all-targets -- -D warnings` | ✅ no issues |
 | Manual smoke | node binary + `curl` | ✅ responses correct (incl. new methods + tracing logs) |
 
-> The test count grew from 10 to 12 in a post-assessment polish pass that fixed
-> `eth_call` revert handling and added common read methods; see the bottom of
-> this file.
+> The count grew 10 → 12 → 18 across two post-assessment passes: a spec-review
+> polish (fixed `eth_call` revert handling, added read methods) and a
+> reliability pass adding failure-path and real-scenario coverage. Both are
+> documented at the bottom of this file.
 
 All tests are deterministic (fixed genesis timestamp, parent-relative block
 timestamps, no wall-clock or randomness) and pass reliably on repeated runs —
@@ -132,6 +133,23 @@ correctness gap and a few low-risk usability additions, applied here:
 | Request/startup logging via `tracing` | Manual smoke (log lines observed) |
 | Multi-stage `Dockerfile` + `.dockerignore` | Authored; **not** built here — no Docker daemon in the sandbox |
 
-Final count: **12 tests pass, 0 failed**; `fmt` and `clippy -D warnings` clean.
 The native binary was re-smoke-tested over `curl` — `eth_chainId` → `0x539`,
 `net_version` → `1337`, and the `tracing` request logs appear as expected.
+
+## Reliability pass — failure paths & real scenarios
+
+The original suite was happy-path-heavy. This pass added `tests/behavior.rs`
+(6 tests) targeting the paths where reliability bugs hide — the node's *rejection*
+behavior and scenarios the phase tests never exercised. All passed on the first
+run, confirming the existing implementation was already correct on each:
+
+| Test | What it guards against |
+|------|------------------------|
+| `invalid_transactions_are_rejected_and_do_not_mine` | Silently accepting bad transactions. Covers nonce-too-high, insufficient funds, wrong chain id, and undecodable bytes — each must return `-32000` **and** leave the chain height unchanged. |
+| `reverting_transaction_mines_status_zero_and_rolls_back_state` | A mined tx that reverts must produce a `status: 0x0` receipt, roll back its storage writes (verified via `eth_getStorageAt`), yet still consume the sender's nonce. |
+| `value_transfer_between_accounts` | Plain ETH transfer (no contract) — recipient gains exactly the value, sender loses value + gas. |
+| `log_emitting_contract_populates_receipt_logs_and_bloom` | Exercises the receipt log + `logsBloom` path with a `LOG0`-emitting contract (previously built but never run). |
+| `concurrent_submissions_serialize_into_distinct_blocks` | The single write lock: 8 concurrent submissions must land in distinct, contiguous blocks with the tip and sender nonce matching the number of successes — no races, no duplicate block numbers. |
+| `rpc_edge_cases` | Spec edge cases: invalid params → `-32602`, unknown block/hash → `null`, `earliest` → genesis. |
+
+Final count: **18 tests pass, 0 failed**; `fmt` and `clippy -D warnings` clean.

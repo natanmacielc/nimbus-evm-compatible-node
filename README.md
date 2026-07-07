@@ -198,6 +198,7 @@ tests/
   common/mod.rs      shared harness: sign txs, spawn node, rpc_call
   rpc.rs             JSON-RPC round-trip, revert handling, read methods
   integration.rs     full lifecycle + restart persistence
+  behavior.rs        failure paths, value transfer, logs, concurrency
 Dockerfile           multi-stage build → slim runtime image
 ```
 
