@@ -25,7 +25,10 @@ The build is executed in phases; each phase ends green (compiles, tests pass,
 | 2 | revm-backed EVM execution + block mining (automine) | ✅ Done |
 | 3 | HTTP JSON-RPC 2.0 server (6 `eth_*` methods) | ✅ Done |
 | 4 | Full integration test + restart-persistence test | ✅ Done |
-| 5 | Documentation polish + final quality pass | ⏳ Next |
+| 5 | Documentation polish + final quality pass | ✅ Done |
+
+All five phases are complete. The node builds clean, passes `cargo fmt --check`
+and `cargo clippy --all-targets -- -D warnings`, and all 10 tests pass.
 
 Current test results are recorded in [`TEST_RESULTS.md`](./TEST_RESULTS.md).
 
@@ -155,6 +158,31 @@ execute against a `StateDb` view of current storage → apply the state diff →
 assemble a block/tx/receipt → persist and `flush()` → return the tx hash. A
 later `eth_getTransactionReceipt` reads the stored receipt straight back.
 
+### Project layout
+
+```
+src/
+  main.rs            entry point: open storage, init chain, serve HTTP
+  lib.rs             module wiring
+  error.rs           StorageError / ExecutionError / NodeError
+  chain.rs           genesis, automine, block/tx/receipt assembly
+  storage/
+    mod.rs           sled trees + typed get/put/delete + flush
+    types.rs         AccountRecord, StoredBlock, StoredTx, StoredReceipt
+  evm/
+    db.rs            revm Database adapter over storage
+    executor.rs      tx decode → execute → apply state diff; eth_call path
+  rpc/
+    mod.rs           axum server, JSON-RPC envelope, dispatch
+    methods.rs       the 6 eth_* handlers + param parsing
+    encode.rs        spec-shaped JSON for blocks/txs/receipts/logs
+    error.rs         JSON-RPC error codes + mappings
+tests/
+  common/mod.rs      shared harness: sign txs, spawn node, rpc_call
+  rpc.rs             Phase 3 JSON-RPC round-trip
+  integration.rs     Phase 4 full lifecycle + restart persistence
+```
+
 ---
 
 ## Implemented JSON-RPC methods
@@ -228,16 +256,27 @@ test) is in scope.
 
 ---
 
-## What's remaining
+## Known gaps & next steps
 
-- **Phase 5** — final documentation polish and a last full quality pass
-  (`fmt` + `clippy -D warnings` + `test`), plus a closing summary of known gaps
-  and next steps.
+What works today: all six RPC methods, real EVM execution with contract
+deployment and interaction, persisted bytecode/storage/balances/nonces, block
+mining, and durable state across restarts — all verified end-to-end over HTTP
+(see [`TEST_RESULTS.md`](./TEST_RESULTS.md)).
 
-Phase 4 (done) added the mandatory end-to-end integration test — deploy a
-contract via `eth_sendRawTransaction`, interact with it, mine, verify the
-receipt and updated state via `eth_call` — plus a restart-persistence test that
-shuts the node down, reopens the same data directory, and confirms all state
-(chain tip, blocks by number and hash, receipts, contract code, storage slots,
-balances, and account nonces) persisted, then continues mining on the restored
-chain. Both run over real HTTP. See [`TEST_RESULTS.md`](./TEST_RESULTS.md).
+Given more time, in rough priority order, I would:
+
+1. **Historical state & `eth_getStorageAt`.** Add a per-block state view (or a
+   simple state-root/trie) so `eth_getBalance`/`eth_call` can answer for past
+   blocks, and implement `eth_getStorageAt`, `eth_getTransactionByHash`,
+   `eth_blockNumber`, `eth_chainId`, and `eth_getTransactionCount` to round out
+   a standard wallet's needs.
+2. **Faithful gas & fees.** Honor the EIP-1559 max/priority split and access
+   lists instead of collapsing to one effective price, and compute real
+   transactions/receipts/state roots in the header.
+3. **Atomic commits.** Wrap the per-block writes (state diff + block + tx +
+   receipt) in a single sled transaction so a crash mid-mine can't leave state
+   applied without its block. Today they're separate writes with a final flush.
+4. **Mempool + real timestamps.** Replace automine with a mempool and a block
+   builder that can bundle multiple transactions, and use wall-clock timestamps.
+5. **The bonus items** — node distribution and parallel execution — starting
+   from the single-writer lock in `rpc/` as the seam to parallelize behind.

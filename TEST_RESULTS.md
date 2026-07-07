@@ -1,8 +1,9 @@
 # Test Results
 
 Recorded **2026-07-07**, toolchain `cargo 1.96.1`, platform macOS (darwin).
+Final gate — all five phases (0–5) complete.
 
-Summary of the full quality gate across all phases built so far (0–4):
+Summary of the full quality gate across all phases:
 
 | Gate | Command | Result |
 |------|---------|--------|
@@ -107,7 +108,8 @@ $ curl ... eth_bogus []
 
 ---
 
-## Not yet covered (upcoming phases)
+## Final pass (Phase 5)
 
-- **Phase 5** will re-run the full gate one final time and record the result,
-  alongside the final documentation pass.
+The full gate was re-run one final time after the documentation pass:
+`cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` reports
+no issues, and all **10 tests pass**. The project is ready to submit.
