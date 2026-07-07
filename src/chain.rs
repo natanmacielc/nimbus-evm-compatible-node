@@ -13,7 +13,9 @@
 
 use std::sync::Arc;
 
-use alloy_consensus::Header;
+use alloy_consensus::proofs::{calculate_receipt_root, calculate_transaction_root};
+use alloy_consensus::{Eip658Value, Header, Receipt, ReceiptEnvelope, TxEnvelope};
+use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256, address};
 use revm::primitives::KECCAK_EMPTY;
 
@@ -136,9 +138,16 @@ impl Chain {
             basefee: 0,
         };
 
-        // Execute + persist state diff. On error, nothing below runs, so no
-        // partial block is recorded.
-        let exec = executor::execute(&self.storage, &raw, &ctx, CHAIN_ID)?;
+        // Execute, collecting the outcome and the state diff. Nothing is written
+        // yet: execution and persistence are separate so the commit is atomic.
+        // On error, nothing below runs, so no partial block is recorded.
+        let (exec, diff) = executor::execute(&self.storage, &raw, &ctx, CHAIN_ID)?;
+
+        // Real transactions and receipts roots over this single-transaction block,
+        // computed the same way Ethereum does (a Merkle-Patricia trie of the
+        // 2718-encoded items) rather than left at the header's zero defaults.
+        let transactions_root = transactions_root(&raw)?;
+        let receipts_root = receipts_root(&exec);
 
         let header = Header {
             parent_hash: parent.header.hash_slow(),
@@ -147,23 +156,25 @@ impl Chain {
             gas_used: exec.gas_used,
             gas_limit: BLOCK_GAS_LIMIT,
             beneficiary: COINBASE,
+            transactions_root,
+            receipts_root,
             ..Default::default()
         };
         let block_hash = header.hash_slow();
 
-        self.storage.put_block(&StoredBlock {
+        let block = StoredBlock {
             header,
             tx_hashes: vec![exec.tx_hash],
-        })?;
-        self.storage.put_tx(&StoredTx {
+        };
+        let stored_tx = StoredTx {
             hash: exec.tx_hash,
             raw,
             sender: exec.sender,
             block_number: number,
             block_hash,
             tx_index: 0,
-        })?;
-        self.storage.put_receipt(&StoredReceipt {
+        };
+        let stored_receipt = StoredReceipt {
             tx_hash: exec.tx_hash,
             tx_index: 0,
             block_number: number,
@@ -176,10 +187,13 @@ impl Chain {
             // Single-transaction blocks, so cumulative == this tx's gas.
             cumulative_gas_used: exec.gas_used,
             logs: exec.logs,
-        })?;
-        // Durability point: flush so a crash right after mining cannot lose the
-        // block or its state — the restart-persistence guarantee.
-        self.storage.flush()?;
+        };
+
+        // Atomic durability point: the state diff, block, transaction, and receipt
+        // all land in one sled transaction, then flush. A crash mid-mine leaves
+        // either the whole block or none of it — never state without its block.
+        self.storage
+            .commit_block(&diff, &block, &stored_tx, &stored_receipt)?;
 
         Ok(exec.tx_hash)
     }
@@ -212,6 +226,32 @@ impl Chain {
             NodeError::Inconsistent(format!("latest pointer references missing block {number}"))
         })
     }
+}
+
+/// Compute the transactions root for a block holding this single raw transaction.
+///
+/// Re-decodes the canonical 2718 bytes — cheap, since the expensive signature
+/// recovery already happened during execution — so alloy can hash them into the
+/// same Merkle-Patricia root Ethereum uses.
+fn transactions_root(raw: &Bytes) -> Result<B256, NodeError> {
+    let envelope = TxEnvelope::decode_2718(&mut raw.as_ref()).map_err(|e| {
+        NodeError::Inconsistent(format!("just-executed tx failed to re-decode: {e}"))
+    })?;
+    Ok(calculate_transaction_root(std::slice::from_ref(&envelope)))
+}
+
+/// Compute the receipts root for a block holding this single execution.
+///
+/// Builds the canonical receipt (status, cumulative gas, logs, and the derived
+/// bloom) and hashes it the way Ethereum roots receipts.
+fn receipts_root(exec: &executor::Execution) -> B256 {
+    let receipt = Receipt {
+        status: Eip658Value::Eip658(exec.status),
+        cumulative_gas_used: exec.gas_used,
+        logs: exec.logs.clone(),
+    };
+    let envelope = ReceiptEnvelope::Legacy(receipt.with_bloom());
+    calculate_receipt_root(std::slice::from_ref(&envelope))
 }
 
 #[cfg(test)]

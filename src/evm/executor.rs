@@ -7,8 +7,10 @@
 //! 1. Decode the EIP-2718 envelope and recover the sender from its signature.
 //! 2. Translate it into a revm [`TxEnv`] and run it against a [`StateDb`] view
 //!    of current storage, under a block environment supplied by the caller.
-//! 3. Persist the resulting state diff (balances, nonces, code, slots) back to
-//!    storage, then summarize the outcome as an [`Execution`] for receipt-building.
+//! 3. Collect the resulting state changes (balances, nonces, code, slots) into a
+//!    [`StateDiff`] and summarize the outcome as an [`Execution`]. Execution
+//!    itself writes *nothing*: the caller commits the diff atomically alongside
+//!    the block it produces (see [`crate::storage::Storage::commit_block`]).
 //!
 //! Design choices (documented in the README):
 //! - **Fee model.** The block base fee is zero and we pass the transaction's
@@ -35,7 +37,7 @@ use revm::{Context, ExecuteEvm, MainBuilder, MainContext};
 use crate::error::ExecutionError;
 use crate::evm::db::StateDb;
 use crate::storage::Storage;
-use crate::storage::types::AccountRecord;
+use crate::storage::types::{AccountRecord, StateDiff};
 
 /// The block-level environment a transaction executes under.
 ///
@@ -80,17 +82,18 @@ pub struct Execution {
     pub logs: Vec<Log>,
 }
 
-/// Execute one raw transaction against current storage and persist its effects.
+/// Execute one raw transaction against current storage, returning its outcome
+/// and the state changes it produced (without writing them).
 ///
-/// On `Ok`, the state diff has already been written to `storage`; the returned
-/// [`Execution`] describes the outcome. On `Err`, nothing was persisted — the
-/// transaction was rejected before its state could be committed.
+/// On `Ok`, the returned [`Execution`] describes the outcome and the [`StateDiff`]
+/// holds every mutation to persist; the caller commits both atomically. On
+/// `Err`, the transaction was rejected before producing any effects.
 pub fn execute(
     storage: &Storage,
     raw: &Bytes,
     ctx: &BlockContext,
     chain_id: u64,
-) -> Result<Execution, ExecutionError> {
+) -> Result<(Execution, StateDiff), ExecutionError> {
     // 1. Decode and authenticate the transaction.
     let envelope = TxEnvelope::decode_2718(&mut raw.as_ref())
         .map_err(|e| ExecutionError::Decode(e.to_string()))?;
@@ -119,16 +122,16 @@ pub fn execute(
         .transact(tx_env)
         .map_err(|e| ExecutionError::Evm(e.to_string()))?;
 
-    // 3. Persist the state diff before returning, so the next transaction in the
-    //    block sees this one's effects.
-    apply_state(storage, state)?;
+    // 3. Collect the state diff for the caller to commit atomically with the
+    //    block. We do not write here.
+    let diff = build_diff(state);
 
     let to = match envelope.kind() {
         TxKind::Call(addr) => Some(addr),
         TxKind::Create => None,
     };
 
-    Ok(Execution {
+    let execution = Execution {
         tx_hash,
         sender,
         to,
@@ -137,7 +140,8 @@ pub fn execute(
         gas_used: result.tx_gas_used(),
         logs: result.logs().to_vec(),
         // `result` is consumed by the accessors above in field order; logs last.
-    })
+    };
+    Ok((execution, diff))
 }
 
 /// Simulate a call without persisting anything, returning the raw output.
@@ -210,15 +214,18 @@ fn build_block_env(ctx: &BlockContext) -> BlockEnv {
     }
 }
 
-/// Write revm's post-execution state diff back to storage.
+/// Translate revm's post-execution state into a [`StateDiff`].
 ///
-/// revm returns every account it *touched*; we translate that into our record
-/// types and slot writes. Selfdestructed and (EIP-161) emptied accounts are
-/// removed along with their storage; everyone else has their balance/nonce/code
-/// rewritten and only their *changed* slots persisted.
-fn apply_state(storage: &Storage, state: EvmState) -> Result<(), ExecutionError> {
+/// revm returns every account it *touched*; we distil that into our record types
+/// and slot changes without touching the disk. Selfdestructed and (EIP-161)
+/// emptied accounts are marked for erasure along with their storage; everyone
+/// else contributes an upsert plus only their *changed* slots. The caller
+/// commits the whole diff in one atomic transaction.
+fn build_diff(state: EvmState) -> StateDiff {
+    let mut diff = StateDiff::default();
+
     for (address, account) in state {
-        // Untouched accounts were only read, never modified — nothing to write.
+        // Untouched accounts were only read, never modified — nothing to record.
         if !account.is_touched() {
             continue;
         }
@@ -226,38 +233,41 @@ fn apply_state(storage: &Storage, state: EvmState) -> Result<(), ExecutionError>
         // Selfdestructed or emptied (EIP-161 state clearing) accounts are erased
         // entirely, including any storage they held.
         if account.is_selfdestructed() || account.is_empty() {
-            storage.delete_account(&address)?;
-            storage.delete_account_storage(&address)?;
+            diff.account_deletes.push(address);
+            diff.storage_wipes.push(address);
             continue;
         }
 
         let info = &account.info;
 
-        // Persist newly deployed bytecode (content-addressed by its hash).
+        // Record newly deployed bytecode (content-addressed by its hash).
         if info.code_hash != KECCAK_EMPTY
             && let Some(code) = &info.code
         {
-            storage.put_code(&info.code_hash, &code.original_bytes())?;
+            diff.code_upserts
+                .push((info.code_hash, code.original_bytes()));
         }
 
-        storage.put_account(
-            &address,
-            &AccountRecord {
+        diff.account_upserts.push((
+            address,
+            AccountRecord {
                 balance: info.balance,
                 nonce: info.nonce,
                 code_hash: info.code_hash,
             },
-        )?;
+        ));
 
-        // Only slots that actually changed are rewritten; a slot cleared to zero
+        // Only slots that actually changed are recorded; a slot cleared to zero
         // is deleted so it reads back as the implicit zero rather than stored zero.
         for (slot, value) in account.changed_storage_slots() {
             if value.present_value.is_zero() {
-                storage.delete_slot(&address, slot)?;
+                diff.slot_deletes.push((address, *slot));
             } else {
-                storage.put_slot(&address, slot, &value.present_value)?;
+                diff.slot_upserts
+                    .push((address, *slot, value.present_value));
             }
         }
     }
-    Ok(())
+
+    diff
 }

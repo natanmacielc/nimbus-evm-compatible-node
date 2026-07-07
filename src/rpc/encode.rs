@@ -11,12 +11,13 @@
 //! - **Data** (hashes, addresses, byte strings) are fixed-length hex and are
 //!   produced by the alloy types' own `serde` implementations via [`json!`].
 //!
-//! Fixed-width block-header fields we do not meaningfully compute in this node
-//! (state/receipts/transactions roots) are serialized straight from the stored
-//! header's defaults, so the shape is spec-valid even where the value is nominal.
+//! Block-header fields are serialized straight from the stored header. The
+//! transactions and receipts roots are computed for real at mining time (see
+//! [`crate::chain`]); the state root is the one root still left at its default,
+//! documented as a scope decision in the README.
 
-use alloy_consensus::TxEnvelope;
 use alloy_consensus::transaction::Transaction;
+use alloy_consensus::{TxEnvelope, TxType};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Bloom, Log, U256};
 use serde_json::{Value, json};
@@ -99,12 +100,25 @@ pub fn block_to_json(
 /// Serialize a stored transaction to the `eth_getBlockBy*` full-transaction
 /// object shape.
 ///
-/// Fields are recovered by decoding the canonical raw bytes; the signature
-/// components (`v`/`r`/`s`) are omitted deliberately — no required flow in this
-/// node consumes them, and their absence is documented as a scope decision.
+/// Fields — including the signature components — are recovered by decoding the
+/// canonical raw bytes, so the object round-trips back to the exact signed
+/// transaction a client submitted.
 pub fn tx_to_json(tx: &StoredTx) -> Result<Value, RpcError> {
     let envelope = TxEnvelope::decode_2718(&mut tx.raw.as_ref())
         .map_err(|e| RpcError::internal(format!("stored tx failed to decode: {e}")))?;
+
+    // Signature: `r`/`s` are the ECDSA scalars; `yParity` is the recovery bit.
+    // `v` is the legacy-encoded recovery id (EIP-155 for chain-bound legacy txs,
+    // 27/28 otherwise); typed transactions carry `v == yParity` per EIP-2718.
+    let signature = envelope.signature();
+    let y_parity = signature.v() as u64;
+    let v = match envelope.tx_type() {
+        TxType::Legacy => match envelope.chain_id() {
+            Some(chain_id) => 35 + chain_id * 2 + y_parity,
+            None => 27 + y_parity,
+        },
+        _ => y_parity,
+    };
 
     Ok(json!({
         "hash": tx.hash,
@@ -120,6 +134,10 @@ pub fn tx_to_json(tx: &StoredTx) -> Result<Value, RpcError> {
         "input": envelope.input(),
         "chainId": envelope.chain_id().map(quantity),
         "type": quantity(envelope.tx_type() as u64),
+        "v": quantity(v),
+        "yParity": quantity(y_parity),
+        "r": quantity_u256(signature.r()),
+        "s": quantity_u256(signature.s()),
     }))
 }
 

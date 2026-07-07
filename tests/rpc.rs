@@ -125,6 +125,107 @@ async fn eth_call_on_reverting_contract_returns_error() {
 }
 
 #[tokio::test]
+async fn batch_requests_return_an_array_of_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = TestNode::spawn(dir.path()).await;
+    let client = reqwest::Client::new();
+    let url = node.url();
+
+    // A batch mixing a valid read, an unknown method, and a second valid read.
+    let batch = json!([
+        { "jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": [] },
+        { "jsonrpc": "2.0", "id": 2, "method": "eth_notARealMethod", "params": [] },
+        { "jsonrpc": "2.0", "id": 3, "method": "eth_blockNumber", "params": [] },
+    ]);
+    let responses: serde_json::Value = client
+        .post(&url)
+        .json(&batch)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let arr = responses.as_array().expect("batch yields an array");
+    assert_eq!(arr.len(), 3, "one response per request");
+    // Responses carry their request's id and the expected result/error.
+    assert_eq!(arr[0]["id"], 1);
+    assert_eq!(arr[0]["result"], "0x539");
+    assert_eq!(arr[1]["id"], 2);
+    assert_eq!(arr[1]["error"]["code"], -32601);
+    assert_eq!(arr[2]["id"], 3);
+    assert_eq!(arr[2]["result"], "0x0");
+
+    // An empty batch is a single invalid-request error, not an array.
+    let empty: serde_json::Value = client
+        .post(&url)
+        .json(&json!([]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty["error"]["code"], -32600);
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn transaction_object_carries_signature_and_block_carries_real_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = TestNode::spawn(dir.path()).await;
+    let client = reqwest::Client::new();
+    let url = node.url();
+    let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
+
+    let raw = sign_raw_tx(
+        &signer,
+        0,
+        TxKind::Create,
+        hex_bytes(COUNTER_DEPLOY_CODE).into(),
+    );
+    let send = rpc_call(&client, &url, "eth_sendRawTransaction", json!([raw])).await;
+    let tx_hash = send["result"].as_str().unwrap().to_string();
+
+    // The full transaction object now includes v/r/s/yParity, all recoverable
+    // from the stored raw bytes.
+    let tx = rpc_call(&client, &url, "eth_getTransactionByHash", json!([tx_hash])).await;
+    let t = &tx["result"];
+    let zero_word = "0x0000000000000000000000000000000000000000000000000000000000000000";
+    for field in ["v", "yParity", "r", "s"] {
+        assert!(
+            t[field].as_str().is_some(),
+            "tx object must carry `{field}`"
+        );
+    }
+    assert_ne!(t["r"], "0x0", "r must be the real signature scalar");
+    assert_ne!(t["s"], "0x0", "s must be the real signature scalar");
+    // A legacy tx on chain 1337 encodes v as 35 + 2*1337 + yParity ∈ {2709, 2710}.
+    let v = u64::from_str_radix(t["v"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+    assert!(
+        v == 2709 || v == 2710,
+        "legacy v must be EIP-155 encoded, got {v}"
+    );
+
+    // The mined block's transactions and receipts roots are real (non-zero),
+    // not the header's zero defaults.
+    let block = rpc_call(&client, &url, "eth_getBlockByNumber", json!(["0x1", false])).await;
+    let b = &block["result"];
+    assert_ne!(
+        b["transactionsRoot"], zero_word,
+        "transactionsRoot must be computed"
+    );
+    assert_ne!(
+        b["receiptsRoot"], zero_word,
+        "receiptsRoot must be computed"
+    );
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
 async fn additional_read_methods() {
     let dir = tempfile::tempdir().unwrap();
     let node = TestNode::spawn(dir.path()).await;

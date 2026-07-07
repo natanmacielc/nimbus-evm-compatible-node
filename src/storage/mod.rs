@@ -22,7 +22,7 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::error::StorageError;
-use types::{AccountRecord, StoredBlock, StoredReceipt, StoredTx};
+use types::{AccountRecord, StateDiff, StoredBlock, StoredReceipt, StoredTx};
 
 /// Account state: address (20 bytes) → JSON [`AccountRecord`].
 const TREE_ACCOUNTS: &str = "accounts";
@@ -240,6 +240,111 @@ impl Storage {
     pub fn put_receipt(&self, receipt: &StoredReceipt) -> Result<(), StorageError> {
         put_json(&self.receipts, receipt.tx_hash.as_slice(), receipt)
     }
+
+    // ------------------------------------------------------------ atomic commit
+
+    /// Atomically commit one mined block: its state diff, the block, the block's
+    /// transaction and receipt, and the advanced chain-tip pointer — all inside a
+    /// single sled transaction, then flush to disk.
+    ///
+    /// Either every write lands or none do. This is what upgrades the durability
+    /// guarantee from "each write flushed in turn" to "a crash mid-mine can never
+    /// leave state applied without the block that produced it" (or vice versa).
+    /// The write path is still expected to be serialized by a single writer; this
+    /// method provides atomicity, not concurrency control.
+    pub fn commit_block(
+        &self,
+        diff: &StateDiff,
+        block: &StoredBlock,
+        tx: &StoredTx,
+        receipt: &StoredReceipt,
+    ) -> Result<(), StorageError> {
+        use sled::Transactional;
+        use sled::transaction::TransactionError;
+
+        // sled transactions cannot iterate, so resolve any selfdestruct storage
+        // wipes to concrete keys up front. Safe because the write path is
+        // single-threaded, so nothing mutates these slots between here and commit.
+        let mut wipe_keys: Vec<sled::IVec> = Vec::new();
+        for address in &diff.storage_wipes {
+            for entry in self.slots.scan_prefix(address.as_slice()) {
+                let (key, _) = entry?;
+                wipe_keys.push(key);
+            }
+        }
+
+        // Serialize every JSON value *before* entering the transaction: the
+        // closure must be infallible (sled may retry it on conflict), whereas
+        // serialization can fail. Byte-level writes inside the closure cannot.
+        let account_bytes = diff
+            .account_upserts
+            .iter()
+            .map(|(address, record)| Ok((*address, serde_json::to_vec(record)?)))
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let block_number_be = block.header.number.to_be_bytes();
+        let block_hash = block.header.hash_slow();
+        let block_json = serde_json::to_vec(block)?;
+        let tx_json = serde_json::to_vec(tx)?;
+        let receipt_json = serde_json::to_vec(receipt)?;
+
+        let trees = (
+            &self.accounts,
+            &self.code,
+            &self.slots,
+            &self.blocks,
+            &self.block_hash_index,
+            &self.txs,
+            &self.receipts,
+            &self.meta,
+        );
+
+        trees
+            .transaction(
+                |(accounts, code, slots, blocks, block_hash_index, txs, receipts, meta)| {
+                    // 1. State diff — deletes first, then upserts.
+                    for address in &diff.account_deletes {
+                        accounts.remove(address.as_slice())?;
+                    }
+                    for key in &wipe_keys {
+                        slots.remove(key.as_ref())?;
+                    }
+                    for (address, bytes) in &account_bytes {
+                        accounts.insert(address.as_slice(), bytes.clone())?;
+                    }
+                    for (code_hash, bytecode) in &diff.code_upserts {
+                        code.insert(code_hash.as_slice(), bytecode.as_ref())?;
+                    }
+                    for (address, slot, value) in &diff.slot_upserts {
+                        slots
+                            .insert(&slot_key(address, slot)[..], &value.to_be_bytes::<32>()[..])?;
+                    }
+                    for (address, slot) in &diff.slot_deletes {
+                        slots.remove(&slot_key(address, slot)[..])?;
+                    }
+
+                    // 2. Block, its hash index, transaction, and receipt.
+                    blocks.insert(&block_number_be[..], block_json.clone())?;
+                    block_hash_index.insert(block_hash.as_slice(), &block_number_be[..])?;
+                    txs.insert(tx.hash.as_slice(), tx_json.clone())?;
+                    receipts.insert(receipt.tx_hash.as_slice(), receipt_json.clone())?;
+
+                    // 3. Advance the tip: a mined block always extends the chain.
+                    meta.insert(META_LATEST_BLOCK, &block_number_be[..])?;
+
+                    Ok(())
+                },
+            )
+            .map_err(|err: TransactionError<()>| match err {
+                TransactionError::Storage(err) => StorageError::Sled(err),
+                // The closure never calls `abort`, so this arm is unreachable.
+                TransactionError::Abort(()) => {
+                    unreachable!("commit_block never aborts its transaction")
+                }
+            })?;
+
+        self.db.flush()?;
+        Ok(())
+    }
 }
 
 /// Composite key for a storage slot: 20-byte address ‖ 32-byte slot index.
@@ -397,6 +502,89 @@ mod tests {
             Some(block1)
         );
         assert!(storage.get_block_by_number(2).unwrap().is_none());
+    }
+
+    #[test]
+    fn commit_block_applies_diff_block_tx_and_receipt_atomically() {
+        use types::StateDiff;
+
+        let (_dir, storage) = temp_storage();
+        let account = address!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266");
+        let contract = address!("5fbdb2315678afecb367f032d93f642f64180aa3");
+        let code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let code_hash = keccak256(&code);
+
+        // A pre-existing slot that this block wipes (simulating selfdestruct).
+        let doomed = address!("000000000000000000000000000000000000dead");
+        storage
+            .put_slot(&doomed, &U256::ZERO, &U256::from(99))
+            .unwrap();
+
+        let diff = StateDiff {
+            account_upserts: vec![(account, sample_account())],
+            account_deletes: vec![doomed],
+            code_upserts: vec![(code_hash, code.clone())],
+            slot_upserts: vec![(contract, U256::ZERO, U256::from(7))],
+            slot_deletes: vec![],
+            storage_wipes: vec![doomed],
+        };
+
+        let header = Header {
+            number: 1,
+            ..Default::default()
+        };
+        let block = StoredBlock {
+            header,
+            tx_hashes: vec![b256!(
+                "00000000000000000000000000000000000000000000000000000000000000aa"
+            )],
+        };
+        let block_hash = block.header.hash_slow();
+        let tx = StoredTx {
+            hash: b256!("00000000000000000000000000000000000000000000000000000000000000aa"),
+            raw: Bytes::from_static(&[0x01, 0x02]),
+            sender: account,
+            block_number: 1,
+            block_hash,
+            tx_index: 0,
+        };
+        let receipt = StoredReceipt {
+            tx_hash: tx.hash,
+            tx_index: 0,
+            block_number: 1,
+            block_hash,
+            from: account,
+            to: None,
+            contract_address: Some(contract),
+            status: true,
+            gas_used: 21_000,
+            cumulative_gas_used: 21_000,
+            logs: vec![],
+        };
+
+        storage.commit_block(&diff, &block, &tx, &receipt).unwrap();
+
+        // Every write in the diff landed.
+        assert_eq!(
+            storage.get_account(&account).unwrap(),
+            Some(sample_account())
+        );
+        assert_eq!(storage.get_code(&code_hash).unwrap(), Some(code));
+        assert_eq!(
+            storage.get_slot(&contract, &U256::ZERO).unwrap(),
+            Some(U256::from(7))
+        );
+        // The wiped account and its storage are gone.
+        assert!(storage.get_slot(&doomed, &U256::ZERO).unwrap().is_none());
+        // Block, tx, receipt, and the advanced tip are all present.
+        assert_eq!(storage.latest_block_number().unwrap(), Some(1));
+        assert_eq!(storage.get_block_by_number(1).unwrap(), Some(block));
+        assert!(storage.get_block_by_hash(&block_hash).unwrap().is_some());
+        assert_eq!(storage.get_tx(&tx.hash).unwrap(), Some(tx));
+        assert_eq!(
+            storage.get_receipt(&receipt.tx_hash).unwrap(),
+            Some(receipt)
+        );
     }
 
     #[test]

@@ -28,7 +28,7 @@ The build is executed in phases; each phase ends green (compiles, tests pass,
 | 5 | Documentation polish + final quality pass | ✅ Done |
 
 All five phases are complete. The node builds clean, passes `cargo fmt --check`
-and `cargo clippy --all-targets -- -D warnings`, and all 10 tests pass.
+and `cargo clippy --all-targets -- -D warnings`, and all 21 tests pass.
 
 Current test results are recorded in [`TEST_RESULTS.md`](./TEST_RESULTS.md).
 
@@ -226,6 +226,10 @@ Standard JSON-RPC error codes are returned: `-32700` parse error, `-32600`
 invalid request, `-32601` method not found, `-32602` invalid params, `-32603`
 internal error, and `-32000` for execution errors.
 
+Batch requests are supported: a top-level JSON array of request objects is
+dispatched element by element and answered with an array of responses, per the
+JSON-RPC 2.0 spec.
+
 ---
 
 ## Design decisions
@@ -250,13 +254,16 @@ Choices made where the brief left room, kept as simple as correctness allows:
 - **Single-writer concurrency** — the mutating path (execute + mine) is
   serialized behind one async lock; reads hit shared storage directly. This is
   the boundary that a parallel-execution bonus would replace.
-- **Single (non-batch) JSON-RPC requests** — batch arrays are not handled.
-- **Simplified block header** — Merkle roots (state/transactions/receipts) are
-  left at their defaults rather than computed; the header shape is spec-valid,
-  and the block hash is the real keccak of the header as stored. Full historical
-  trie computation is unnecessary for a single-node dev chain.
-- **Full-transaction objects omit `v`/`r`/`s`** — no required flow consumes the
-  signature components; the economically meaningful fields are all present.
+- **Atomic block commit** — the state diff, block, transaction, receipt, and
+  advanced tip pointer are written in a single `sled` transaction, then flushed.
+  Execution produces a diff but writes nothing; persistence is the storage
+  layer's job. A crash mid-mine therefore leaves either the whole block or none
+  of it — never state applied without the block that produced it.
+- **Simplified block header** — the transactions and receipts roots are computed
+  for real (Merkle-Patricia tries of the 2718-encoded items, as Ethereum does).
+  The **state root** is the one root still left at its default: computing it
+  requires a full account trie, which is the historical-state upgrade below and
+  unnecessary for a single-node dev chain's current-state queries.
 - **Deterministic timestamps** — each block's timestamp is its parent's plus
   one, keeping mining reproducible and independent of the wall clock.
 
@@ -290,22 +297,26 @@ restarts — all verified end-to-end over HTTP (see
 
 Given more time, in rough priority order, I would:
 
-1. **Historical state.** Add a per-block state view (or a simple state-root/trie)
-   so `eth_getBalance`/`eth_call`/`eth_getStorageAt` can answer for past blocks,
-   not just latest.
-2. **Faithful gas & fees.** Honor the EIP-1559 max/priority split and access
-   lists instead of collapsing to one effective price, and compute real
-   transactions/receipts/state roots in the header.
-3. **Atomic commits.** Wrap the per-block writes (state diff + block + tx +
-   receipt) in a single sled transaction so a crash mid-mine can't leave state
-   applied without its block. Today they're separate writes with a final flush.
-4. **Mempool + real timestamps.** Replace automine with a mempool and a block
-   builder that can bundle multiple transactions, and use wall-clock timestamps.
-5. **The bonus items** — node distribution and parallel execution — starting
-   from the single-writer lock in `rpc/` as the seam to parallelize behind.
+1. **Faithful gas & fees.** Honor the EIP-1559 max/priority split and a real
+   per-block base fee instead of collapsing to one effective price at
+   `baseFee = 0`.
+2. **State root + historical state.** Add an account trie so the header's
+   `stateRoot` is computed for real, then persist historical roots so
+   `eth_getBalance`/`eth_call`/`eth_getStorageAt` can answer for past blocks, not
+   just latest.
+3. **Mempool + multi-tx blocks.** Replace automine with a mempool and a block
+   builder that bundles multiple transactions per block (the prerequisite for a
+   meaningful parallel-execution benchmark).
+4. **The bonus items** — parallel execution and node distribution — starting
+   from the single-writer lock in `rpc/` as the seam to parallelize behind, and
+   from the now-pure execute→diff→commit split as the seam to replicate behind.
 
-Already addressed in this pass: `eth_call` now returns a proper "execution
-reverted" error instead of a silent empty success; the common wallet-connect
-read methods (`eth_chainId`, `eth_blockNumber`, `eth_getTransactionByHash`,
+Already addressed: the per-block writes (state diff + block + tx + receipt +
+tip) now commit in a **single atomic `sled` transaction**; the header's
+**transactions and receipts roots** are computed for real; full-transaction
+objects now carry **`v`/`r`/`s`/`yParity`**; the JSON-RPC server handles
+**batch** request arrays; `eth_call` returns a proper "execution reverted" error
+instead of a silent empty success; the common wallet-connect read methods
+(`eth_chainId`, `eth_blockNumber`, `eth_getTransactionByHash`,
 `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`, `net_version`) are
 implemented; and request/startup logging plus a `Dockerfile` were added.

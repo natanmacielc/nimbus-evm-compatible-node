@@ -7,8 +7,11 @@
 //!
 //! Concurrency: reads hit shared storage directly; the one mutating method
 //! (`eth_sendRawTransaction`) serializes behind a single async write lock so
-//! two submissions can't mine conflicting blocks at the same height. Batch
-//! requests are out of scope (documented in the README).
+//! two submissions can't mine conflicting blocks at the same height.
+//!
+//! Batch requests (a top-level JSON array of request objects) are supported: each
+//! element is dispatched in turn and the responses are returned as an array, per
+//! the JSON-RPC 2.0 spec.
 
 pub mod encode;
 pub mod error;
@@ -79,32 +82,69 @@ pub async fn serve(chain: Arc<Chain>, listener: TcpListener) -> std::io::Result<
     axum::serve(listener, router(AppState::new(chain))).await
 }
 
-/// Axum entry point: parse the envelope, dispatch, and wrap the outcome.
+/// Axum entry point: parse the body, dispatch a single request or a batch, and
+/// wrap the outcome.
 ///
 /// The body is read as raw bytes and parsed here (not via `Json<...>`
 /// extraction) so a JSON syntax error becomes a `-32700` JSON-RPC error with a
-/// `200 OK` envelope, as clients expect, rather than a bare `400`.
+/// `200 OK` envelope, as clients expect, rather than a bare `400`. A top-level
+/// array is a batch: each element is handled independently and the responses are
+/// returned as an array.
 async fn handle(State(state): State<AppState>, body: axum::body::Bytes) -> impl IntoResponse {
-    let request: JsonRpcRequest = match serde_json::from_slice(&body) {
-        Ok(request) => request,
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
         Err(_) => return Json(error_response(Value::Null, RpcError::parse_error())),
+    };
+
+    match value {
+        Value::Array(requests) => {
+            // An empty batch array is itself an invalid request (JSON-RPC 2.0).
+            if requests.is_empty() {
+                return Json(error_response(
+                    Value::Null,
+                    RpcError::invalid_request("batch must contain at least one request"),
+                ));
+            }
+            let mut responses = Vec::with_capacity(requests.len());
+            for request in requests {
+                responses.push(handle_one(&state, request).await);
+            }
+            Json(Value::Array(responses))
+        }
+        single => Json(handle_one(&state, single).await),
+    }
+}
+
+/// Handle one JSON-RPC request value, returning its response envelope.
+///
+/// Shared by the single-request and batch paths. A value that isn't a valid
+/// request object maps to `-32600` rather than taking down the whole batch.
+async fn handle_one(state: &AppState, value: Value) -> Value {
+    let request: JsonRpcRequest = match serde_json::from_value(value) {
+        Ok(request) => request,
+        Err(_) => {
+            return error_response(
+                Value::Null,
+                RpcError::invalid_request("not a valid JSON-RPC request object"),
+            );
+        }
     };
 
     // The only structural requirement we enforce: a 2.0 request declares so.
     if request.jsonrpc != "2.0" {
-        return Json(error_response(
+        return error_response(
             request.id,
             RpcError::invalid_request("jsonrpc field must be exactly \"2.0\""),
-        ));
+        );
     }
 
     let id = request.id.clone();
     tracing::info!(method = %request.method, "rpc request");
-    match dispatch(&state, &request.method, &request.params).await {
-        Ok(result) => Json(success_response(id, result)),
+    match dispatch(state, &request.method, &request.params).await {
+        Ok(result) => success_response(id, result),
         Err(err) => {
             tracing::warn!(method = %request.method, code = err.code, message = %err.message, "rpc error");
-            Json(error_response(id, err))
+            error_response(id, err)
         }
     }
 }

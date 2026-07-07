@@ -73,6 +73,33 @@ pub struct StoredTx {
     pub tx_index: u64,
 }
 
+/// A batch of state mutations produced by executing a transaction, ready to be
+/// committed atomically.
+///
+/// Execution (see [`crate::evm::executor`]) is deliberately *pure* with respect
+/// to the disk: it computes *what* changed and returns this diff rather than
+/// writing anything. The storage layer then applies the whole diff — together
+/// with the block, transaction, and receipt — inside a single sled transaction
+/// (see [`crate::storage::Storage::commit_block`]). Keeping execution and
+/// persistence apart is what lets a crash mid-mine leave either everything or
+/// nothing, and it is the seam a future parallel executor will commit behind.
+#[derive(Debug, Clone, Default)]
+pub struct StateDiff {
+    /// Accounts to create or overwrite with a new balance/nonce/code hash.
+    pub account_upserts: Vec<(Address, AccountRecord)>,
+    /// Accounts to erase entirely (selfdestructed or EIP-161 emptied).
+    pub account_deletes: Vec<Address>,
+    /// Newly deployed bytecode, keyed by its keccak hash.
+    pub code_upserts: Vec<(B256, Bytes)>,
+    /// Storage slots to write, as `(address, slot, non-zero value)`.
+    pub slot_upserts: Vec<(Address, U256, U256)>,
+    /// Storage slots to clear (a slot written back to zero is deleted so it
+    /// reads as the implicit zero rather than a stored zero).
+    pub slot_deletes: Vec<(Address, U256)>,
+    /// Accounts whose *entire* storage must be wiped (selfdestruct).
+    pub storage_wipes: Vec<Address>,
+}
+
 /// Execution outcome of a transaction, persisted alongside it.
 ///
 /// Carries every field the `eth_getTransactionReceipt` response needs so the
