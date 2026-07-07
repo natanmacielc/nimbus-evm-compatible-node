@@ -83,6 +83,23 @@ curl -s -X POST http://127.0.0.1:8545 -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["0x0",false]}'
 ```
 
+Logging verbosity is controlled by `RUST_LOG` (default `info`); the node logs
+startup and each RPC method it serves via `tracing`.
+
+### Run with Docker
+
+A multi-stage `Dockerfile` is included. It listens on `0.0.0.0:8545` and stores
+chain data on a `/data` volume so it survives container restarts:
+
+```bash
+docker build -t nimbus .
+docker run --rm -p 8545:8545 -v nimbus-data:/data nimbus
+```
+
+> Note: the Docker build was authored but could not be executed in the
+> development sandbox (no Docker daemon available there); the binary itself is
+> verified natively via `cargo run` and the test suite.
+
 ## Test
 
 ```bash
@@ -173,14 +190,15 @@ src/
     db.rs            revm Database adapter over storage
     executor.rs      tx decode → execute → apply state diff; eth_call path
   rpc/
-    mod.rs           axum server, JSON-RPC envelope, dispatch
-    methods.rs       the 6 eth_* handlers + param parsing
+    mod.rs           axum server, JSON-RPC envelope, dispatch, request logging
+    methods.rs       the eth_* handlers + param parsing
     encode.rs        spec-shaped JSON for blocks/txs/receipts/logs
     error.rs         JSON-RPC error codes + mappings
 tests/
   common/mod.rs      shared harness: sign txs, spawn node, rpc_call
-  rpc.rs             Phase 3 JSON-RPC round-trip
-  integration.rs     Phase 4 full lifecycle + restart persistence
+  rpc.rs             JSON-RPC round-trip, revert handling, read methods
+  integration.rs     full lifecycle + restart persistence
+Dockerfile           multi-stage build → slim runtime image
 ```
 
 ---
@@ -196,7 +214,12 @@ All six required methods, following the Ethereum JSON-RPC specification:
 | `eth_getBlockByHash` | Lookup by block hash; honors `fullTransactions`; `null` if absent. |
 | `eth_getTransactionReceipt` | Full spec receipt (status, gas, logs, bloom, contract address); `null` if unknown. |
 | `eth_getBalance` | Balance at latest state, as a hex quantity. |
-| `eth_call` | Builds a message from a `TransactionRequest`, executes without committing, returns output bytes; nonce/base-fee checks relaxed for reads. |
+| `eth_call` | Builds a message from a `TransactionRequest`, executes without committing, returns output bytes. A revert is surfaced as a `-32000` "execution reverted" error carrying the revert data (not a success), matching geth. |
+
+Beyond the six required methods, a handful of common read methods that standard
+clients (wallets, `ethers`/`web3`) expect on connect are also implemented:
+`eth_chainId`, `net_version`, `eth_blockNumber`, `eth_getTransactionByHash`,
+`eth_getTransactionCount`, `eth_getCode`, and `eth_getStorageAt`.
 
 Standard JSON-RPC error codes are returned: `-32700` parse error, `-32600`
 invalid request, `-32601` method not found, `-32602` invalid params, `-32603`
@@ -258,18 +281,17 @@ test) is in scope.
 
 ## Known gaps & next steps
 
-What works today: all six RPC methods, real EVM execution with contract
-deployment and interaction, persisted bytecode/storage/balances/nonces, block
-mining, and durable state across restarts — all verified end-to-end over HTTP
-(see [`TEST_RESULTS.md`](./TEST_RESULTS.md)).
+What works today: all six required RPC methods plus seven common read methods,
+real EVM execution with contract deployment and interaction, persisted
+bytecode/storage/balances/nonces, block mining, and durable state across
+restarts — all verified end-to-end over HTTP (see
+[`TEST_RESULTS.md`](./TEST_RESULTS.md)).
 
 Given more time, in rough priority order, I would:
 
-1. **Historical state & `eth_getStorageAt`.** Add a per-block state view (or a
-   simple state-root/trie) so `eth_getBalance`/`eth_call` can answer for past
-   blocks, and implement `eth_getStorageAt`, `eth_getTransactionByHash`,
-   `eth_blockNumber`, `eth_chainId`, and `eth_getTransactionCount` to round out
-   a standard wallet's needs.
+1. **Historical state.** Add a per-block state view (or a simple state-root/trie)
+   so `eth_getBalance`/`eth_call`/`eth_getStorageAt` can answer for past blocks,
+   not just latest.
 2. **Faithful gas & fees.** Honor the EIP-1559 max/priority split and access
    lists instead of collapsing to one effective price, and compute real
    transactions/receipts/state roots in the header.
@@ -280,3 +302,9 @@ Given more time, in rough priority order, I would:
    builder that can bundle multiple transactions, and use wall-clock timestamps.
 5. **The bonus items** — node distribution and parallel execution — starting
    from the single-writer lock in `rpc/` as the seam to parallelize behind.
+
+Already addressed in this pass: `eth_call` now returns a proper "execution
+reverted" error instead of a silent empty success; the common wallet-connect
+read methods (`eth_chainId`, `eth_blockNumber`, `eth_getTransactionByHash`,
+`eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`, `net_version`) are
+implemented; and request/startup logging plus a `Dockerfile` were added.

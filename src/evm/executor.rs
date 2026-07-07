@@ -25,7 +25,7 @@ use alloy_consensus::TxEnvelope;
 use alloy_consensus::transaction::{SignerRecoverable, Transaction};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes, Log, TxKind, U256, keccak256};
-use revm::context::result::ResultAndState;
+use revm::context::result::{ExecutionResult, ResultAndState};
 use revm::context::{BlockEnv, TxEnv};
 use revm::primitives::KECCAK_EMPTY;
 use revm::primitives::hardfork::SpecId;
@@ -168,7 +168,14 @@ pub fn call(
         .transact(tx_env)
         .map_err(|e| ExecutionError::Evm(e.to_string()))?;
 
-    Ok(result.into_output().unwrap_or_default())
+    // Unlike a mined transaction (where a revert is a valid status-0 outcome),
+    // `eth_call` must distinguish outcomes: success returns the output, a revert
+    // is surfaced as an error carrying the revert data, and a halt is an error.
+    match result {
+        ExecutionResult::Success { output, .. } => Ok(output.into_data()),
+        ExecutionResult::Revert { output, .. } => Err(ExecutionError::Reverted(output)),
+        ExecutionResult::Halt { reason, .. } => Err(ExecutionError::Halted(format!("{reason:?}"))),
+    }
 }
 
 /// Build a revm [`TxEnv`] from a decoded envelope and recovered sender.

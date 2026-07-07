@@ -31,6 +31,11 @@ pub const DEV_KEY_0: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae7
 pub const COUNTER_DEPLOY_CODE: &str =
     "6012600c60003960126000f36000546001018060005560005260206000f3";
 
+/// A contract whose runtime always reverts with no data (`PUSH1 0 PUSH1 0
+/// REVERT`), prefixed with the standard constructor that returns it. Used to
+/// exercise `eth_call` revert handling.
+pub const REVERT_DEPLOY_CODE: &str = "6005600c60003960056000f360006000fd";
+
 /// A running node under test: its address and the handle needed to stop it.
 ///
 /// Dropping/`shutdown`-ing releases the sled database lock, which is what makes

@@ -13,9 +13,17 @@ use nimbus::chain::Chain;
 use nimbus::rpc;
 use nimbus::storage::Storage;
 use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Structured logging; verbosity is controlled by RUST_LOG (default: info).
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
     let data_dir = std::env::var("NIMBUS_DATA_DIR").unwrap_or_else(|_| "./data".to_string());
     let addr = std::env::var("NIMBUS_ADDR").unwrap_or_else(|_| "127.0.0.1:8545".to_string());
 
@@ -24,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chain = Arc::new(Chain::open(storage)?);
 
     let listener = TcpListener::bind(&addr).await?;
-    println!("nimbus listening on http://{addr} (data dir: {data_dir})");
+    tracing::info!(%addr, %data_dir, "nimbus listening on http://{addr}");
     rpc::serve(chain, listener).await?;
     Ok(())
 }

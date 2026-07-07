@@ -91,6 +91,13 @@ impl From<ExecutionError> for RpcError {
     fn from(err: ExecutionError) -> Self {
         match err {
             ExecutionError::Storage(inner) => inner.into(),
+            // A revert carries return data; expose it as the `data` field so
+            // clients can decode the revert reason, matching geth's behavior.
+            ExecutionError::Reverted(output) => {
+                let mut rpc_err = RpcError::execution("execution reverted");
+                rpc_err.data = serde_json::to_value(output).ok();
+                rpc_err
+            }
             other => RpcError::execution(other.to_string()),
         }
     }

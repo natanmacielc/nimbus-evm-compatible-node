@@ -10,15 +10,18 @@
 //! `latest`/`pending` is accepted syntactically but evaluated against current
 //! state. This is documented as a scope decision in the README.
 
-use alloy_primitives::{Address, Bytes, TxKind, U256};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use alloy_rpc_types::TransactionRequest;
 use revm::context::TxEnv;
+use revm::primitives::KECCAK_EMPTY;
 use serde_json::{Value, json};
 
 use crate::chain::CHAIN_ID;
 use crate::evm::executor;
 use crate::rpc::AppState;
-use crate::rpc::encode::{block_to_json, quantity_u256, receipt_to_json};
+use crate::rpc::encode::{
+    block_to_json, data_u256, quantity, quantity_u256, receipt_to_json, tx_to_json,
+};
 use crate::rpc::error::RpcError;
 
 /// `eth_sendRawTransaction`: decode, execute, automine, return the tx hash.
@@ -104,6 +107,70 @@ pub async fn call(state: &AppState, params: &Value) -> Result<Value, RpcError> {
     Ok(json!(output))
 }
 
+/// `eth_chainId`: the chain id as a quantity. Wallets call this on connect.
+pub async fn chain_id(_state: &AppState, _params: &Value) -> Result<Value, RpcError> {
+    Ok(quantity(CHAIN_ID))
+}
+
+/// `net_version`: the network id as a decimal string (the `net_*` companion to
+/// `eth_chainId`, which many clients still request).
+pub async fn net_version(_state: &AppState, _params: &Value) -> Result<Value, RpcError> {
+    Ok(json!(CHAIN_ID.to_string()))
+}
+
+/// `eth_blockNumber`: height of the chain tip as a quantity.
+pub async fn block_number(state: &AppState, _params: &Value) -> Result<Value, RpcError> {
+    let number = state.chain.storage().latest_block_number()?.unwrap_or(0);
+    Ok(quantity(number))
+}
+
+/// `eth_getTransactionByHash`: the full transaction object, or `null`.
+pub async fn get_transaction_by_hash(state: &AppState, params: &Value) -> Result<Value, RpcError> {
+    let hash = parse_b256(params, 0)?;
+    match state.chain.storage().get_tx(&hash)? {
+        Some(tx) => tx_to_json(&tx),
+        None => Ok(Value::Null),
+    }
+}
+
+/// `eth_getTransactionCount`: an account's nonce (latest state) as a quantity.
+pub async fn get_transaction_count(state: &AppState, params: &Value) -> Result<Value, RpcError> {
+    let address = parse_address(params, 0)?;
+    let nonce = state
+        .chain
+        .storage()
+        .get_account(&address)?
+        .map(|account| account.nonce)
+        .unwrap_or(0);
+    Ok(quantity(nonce))
+}
+
+/// `eth_getCode`: an account's deployed bytecode (latest state), or `0x`.
+pub async fn get_code(state: &AppState, params: &Value) -> Result<Value, RpcError> {
+    let address = parse_address(params, 0)?;
+    let storage = state.chain.storage();
+    let code = match storage.get_account(&address)? {
+        Some(account) if account.code_hash != KECCAK_EMPTY => {
+            storage.get_code(&account.code_hash)?.unwrap_or_default()
+        }
+        _ => Bytes::new(),
+    };
+    Ok(json!(code))
+}
+
+/// `eth_getStorageAt`: a contract storage slot value (latest state) as 32-byte
+/// data.
+pub async fn get_storage_at(state: &AppState, params: &Value) -> Result<Value, RpcError> {
+    let address = parse_address(params, 0)?;
+    let slot = parse_u256(params, 1)?;
+    let value = state
+        .chain
+        .storage()
+        .get_slot(&address, &slot)?
+        .unwrap_or(U256::ZERO);
+    Ok(data_u256(value))
+}
+
 /// Translate an `eth_call` [`TransactionRequest`] into a revm [`TxEnv`].
 ///
 /// Missing fields take call-friendly defaults: no `from` is the zero address,
@@ -164,10 +231,17 @@ fn parse_bytes(params: &Value, index: usize) -> Result<Bytes, RpcError> {
 }
 
 /// Extract a 32-byte hash parameter.
-fn parse_b256(params: &Value, index: usize) -> Result<alloy_primitives::B256, RpcError> {
+fn parse_b256(params: &Value, index: usize) -> Result<B256, RpcError> {
     let s = parse_str(params, index)?;
-    s.parse::<alloy_primitives::B256>()
+    s.parse::<B256>()
         .map_err(|e| RpcError::invalid_params(format!("invalid hash: {e}")))
+}
+
+/// Extract a `0x`-prefixed 256-bit integer parameter (e.g. a storage slot key).
+fn parse_u256(params: &Value, index: usize) -> Result<U256, RpcError> {
+    let s = parse_str(params, index)?;
+    s.parse::<U256>()
+        .map_err(|e| RpcError::invalid_params(format!("invalid 256-bit integer: {e}")))
 }
 
 /// Extract a 20-byte address parameter.

@@ -8,10 +8,14 @@ Summary of the full quality gate across all phases:
 | Gate | Command | Result |
 |------|---------|--------|
 | Build | `cargo build` | ✅ compiles |
-| Unit + integration tests | `cargo test` | ✅ **10 passed, 0 failed** |
+| Unit + integration tests | `cargo test` | ✅ **12 passed, 0 failed** |
 | Formatting | `cargo fmt --check` | ✅ no diffs |
 | Lint | `cargo clippy --all-targets -- -D warnings` | ✅ no issues |
-| Manual smoke | node binary + `curl` | ✅ responses correct |
+| Manual smoke | node binary + `curl` | ✅ responses correct (incl. new methods + tracing logs) |
+
+> The test count grew from 10 to 12 in a post-assessment polish pass that fixed
+> `eth_call` revert handling and added common read methods; see the bottom of
+> this file.
 
 All tests are deterministic (fixed genesis timestamp, parent-relative block
 timestamps, no wall-clock or randomness) and pass reliably on repeated runs —
@@ -40,12 +44,14 @@ test state_persists_across_restart ... ok
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
 
      Running tests/rpc.rs
-running 1 test
+running 3 tests
 test send_raw_transaction_then_fetch_receipt_and_block ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test eth_call_on_reverting_contract_returns_error ... ok
+test additional_read_methods ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
 ```
 
-Total: **10 tests passed, 0 failed.**
+Total: **12 tests passed, 0 failed.**
 
 ---
 
@@ -110,6 +116,22 @@ $ curl ... eth_bogus []
 
 ## Final pass (Phase 5)
 
-The full gate was re-run one final time after the documentation pass:
-`cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` reports
-no issues, and all **10 tests pass**. The project is ready to submit.
+The full gate was re-run after the documentation pass: `cargo fmt --check`
+clean, `cargo clippy --all-targets -- -D warnings` reports no issues, and all
+tests pass.
+
+## Post-assessment polish pass
+
+After the five phases, a review against the JSON-RPC spec surfaced one real
+correctness gap and a few low-risk usability additions, applied here:
+
+| Change | Test |
+|--------|------|
+| `eth_call` now returns a `-32000` "execution reverted" error (with revert data) instead of a silent empty success | `rpc::eth_call_on_reverting_contract_returns_error` |
+| Added common read methods: `eth_chainId`, `net_version`, `eth_blockNumber`, `eth_getTransactionByHash`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` | `rpc::additional_read_methods` |
+| Request/startup logging via `tracing` | Manual smoke (log lines observed) |
+| Multi-stage `Dockerfile` + `.dockerignore` | Authored; **not** built here — no Docker daemon in the sandbox |
+
+Final count: **12 tests pass, 0 failed**; `fmt` and `clippy -D warnings` clean.
+The native binary was re-smoke-tested over `curl` — `eth_chainId` → `0x539`,
+`net_version` → `1337`, and the `tracing` request logs appear as expected.

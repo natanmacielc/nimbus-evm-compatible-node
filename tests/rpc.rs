@@ -7,9 +7,11 @@
 
 mod common;
 
-use alloy_primitives::TxKind;
+use alloy_primitives::{Address, TxKind, U256};
 use alloy_signer_local::PrivateKeySigner;
-use common::{COUNTER_DEPLOY_CODE, DEV_KEY_0, TestNode, hex_bytes, rpc_call, sign_raw_tx};
+use common::{
+    COUNTER_DEPLOY_CODE, DEV_KEY_0, REVERT_DEPLOY_CODE, TestNode, hex_bytes, rpc_call, sign_raw_tx,
+};
 use serde_json::json;
 
 #[tokio::test]
@@ -82,6 +84,136 @@ async fn send_raw_transaction_then_fetch_receipt_and_block() {
     )
     .await;
     assert!(missing["result"].is_null());
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn eth_call_on_reverting_contract_returns_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = TestNode::spawn(dir.path()).await;
+    let client = reqwest::Client::new();
+    let url = node.url();
+    let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
+
+    // Deploy a contract whose every call reverts.
+    let raw = sign_raw_tx(
+        &signer,
+        0,
+        TxKind::Create,
+        hex_bytes(REVERT_DEPLOY_CODE).into(),
+    );
+    let send = rpc_call(&client, &url, "eth_sendRawTransaction", json!([raw])).await;
+    let tx_hash = send["result"].as_str().unwrap();
+    let receipt = rpc_call(&client, &url, "eth_getTransactionReceipt", json!([tx_hash])).await;
+    let contract = receipt["result"]["contractAddress"].as_str().unwrap();
+
+    // eth_call against it must surface a JSON-RPC execution error (not a
+    // successful empty result).
+    let call = rpc_call(
+        &client,
+        &url,
+        "eth_call",
+        json!([{ "to": contract, "input": "0x" }, "latest"]),
+    )
+    .await;
+    assert!(call["result"].is_null(), "revert must not yield a result");
+    assert_eq!(call["error"]["code"], -32000);
+    assert_eq!(call["error"]["message"], "execution reverted");
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn additional_read_methods() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = TestNode::spawn(dir.path()).await;
+    let client = reqwest::Client::new();
+    let url = node.url();
+    let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
+
+    // eth_chainId / net_version reflect chain id 1337 (0x539).
+    let chain_id = rpc_call(&client, &url, "eth_chainId", json!([])).await;
+    assert_eq!(chain_id["result"], "0x539");
+    let net = rpc_call(&client, &url, "net_version", json!([])).await;
+    assert_eq!(net["result"], "1337");
+
+    // Fresh chain: tip is block 0.
+    let bn = rpc_call(&client, &url, "eth_blockNumber", json!([])).await;
+    assert_eq!(bn["result"], "0x0");
+
+    // Deploy the counter (block 1) and increment it once (block 2).
+    let deploy = sign_raw_tx(
+        &signer,
+        0,
+        TxKind::Create,
+        hex_bytes(COUNTER_DEPLOY_CODE).into(),
+    );
+    let send = rpc_call(&client, &url, "eth_sendRawTransaction", json!([deploy])).await;
+    let deploy_hash = send["result"].as_str().unwrap().to_string();
+    let receipt = rpc_call(
+        &client,
+        &url,
+        "eth_getTransactionReceipt",
+        json!([deploy_hash.clone()]),
+    )
+    .await;
+    let contract: Address = receipt["result"]["contractAddress"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let inc = sign_raw_tx(&signer, 1, TxKind::Call(contract), Default::default());
+    rpc_call(&client, &url, "eth_sendRawTransaction", json!([inc])).await;
+
+    // eth_blockNumber advanced to 2.
+    let bn = rpc_call(&client, &url, "eth_blockNumber", json!([])).await;
+    assert_eq!(bn["result"], "0x2");
+
+    // eth_getTransactionCount: the sender has sent 2 transactions.
+    let count = rpc_call(
+        &client,
+        &url,
+        "eth_getTransactionCount",
+        json!([signer.address().to_string(), "latest"]),
+    )
+    .await;
+    assert_eq!(count["result"], "0x2");
+
+    // eth_getCode: the contract has deployed bytecode (18-byte runtime → 0x + 36 hex).
+    let code = rpc_call(
+        &client,
+        &url,
+        "eth_getCode",
+        json!([contract.to_string(), "latest"]),
+    )
+    .await;
+    let code_hex = code["result"].as_str().unwrap();
+    assert!(code_hex.starts_with("0x") && code_hex.len() == 2 + 36);
+
+    // eth_getStorageAt: slot 0 holds the counter value, now 1, as 32-byte data.
+    let slot = rpc_call(
+        &client,
+        &url,
+        "eth_getStorageAt",
+        json!([contract.to_string(), "0x0", "latest"]),
+    )
+    .await;
+    assert_eq!(
+        slot["result"].as_str().unwrap().parse::<U256>().unwrap(),
+        U256::from(1)
+    );
+
+    // eth_getTransactionByHash: returns the deploy tx object.
+    let tx = rpc_call(
+        &client,
+        &url,
+        "eth_getTransactionByHash",
+        json!([deploy_hash.clone()]),
+    )
+    .await;
+    assert_eq!(tx["result"]["hash"], deploy_hash);
+    assert_eq!(tx["result"]["blockNumber"], "0x1");
 
     node.shutdown().await;
 }

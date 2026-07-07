@@ -40,6 +40,14 @@ pub fn quantity_u256(n: U256) -> Value {
     Value::String(format!("0x{n:x}"))
 }
 
+/// Encode a [`U256`] as a fixed-width 32-byte *data* hex string.
+///
+/// Used for `eth_getStorageAt`, whose result is a 32-byte storage word (data),
+/// not a quantity — so it is zero-padded to 64 hex digits rather than minimized.
+pub fn data_u256(value: U256) -> Value {
+    Value::String(format!("0x{value:064x}"))
+}
+
 /// Serialize a block to the `eth_getBlockBy*` response shape.
 ///
 /// When `full` is set, the `transactions` array holds full transaction objects;

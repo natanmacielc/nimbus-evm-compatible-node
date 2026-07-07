@@ -48,6 +48,17 @@ pub enum ExecutionError {
     #[error("EVM rejected transaction: {0}")]
     Evm(String),
 
+    /// The message reverted (`REVERT` opcode), carrying any returned revert
+    /// data. Distinct from [`ExecutionError::Evm`] because `eth_call` surfaces
+    /// this to clients as a spec "execution reverted" error *with* the data,
+    /// whereas a mined transaction that reverts is not an error at all.
+    #[error("execution reverted")]
+    Reverted(alloy_primitives::Bytes),
+
+    /// The EVM halted (out of gas, invalid opcode, etc.) with no return data.
+    #[error("execution halted: {0}")]
+    Halted(String),
+
     /// A storage operation failed while reading inputs or persisting results.
     #[error(transparent)]
     Storage(#[from] StorageError),
