@@ -1,0 +1,240 @@
+# nimbus — an EVM-compatible node
+
+A minimal, single-node Ethereum-compatible blockchain node written in Rust. It
+executes real EVM bytecode via [`revm`](https://github.com/bluealloy/revm),
+persists all chain state to disk with [`sled`](https://github.com/spacejam/sled)
+so it survives restarts, and exposes a spec-compliant HTTP JSON-RPC API.
+
+Built as a technical assessment. The emphasis is on **correctness and clean
+scope** over feature count: the core requirements (JSON-RPC, EVM execution,
+durable storage, an automated end-to-end test) are implemented properly, and the
+bonus items (node distribution, parallel execution) are deliberately left out —
+see [Out of scope](#out-of-scope).
+
+---
+
+## Status
+
+The build is executed in phases; each phase ends green (compiles, tests pass,
+`cargo fmt` + `cargo clippy -D warnings` clean) and is committed separately.
+
+| Phase | Scope | State |
+|------:|-------|-------|
+| 0 | Project rules (`CLAUDE.md`), git init | ✅ Done |
+| 1 | Cargo scaffold + sled-backed storage layer | ✅ Done |
+| 2 | revm-backed EVM execution + block mining (automine) | ✅ Done |
+| 3 | HTTP JSON-RPC 2.0 server (6 `eth_*` methods) | ✅ Done |
+| 4 | Full integration test + restart-persistence test | ⏳ Next |
+| 5 | Documentation polish + final quality pass | ⏳ Upcoming |
+
+Current test results are recorded in [`TEST_RESULTS.md`](./TEST_RESULTS.md).
+
+---
+
+## Requirements
+
+- Rust (edition 2024; developed with cargo 1.96). Install via
+  [rustup](https://rustup.rs).
+- No external services. `sled` is embedded; there is no database to run.
+
+## Setup & run
+
+```bash
+# Build
+cargo build
+
+# Run the node (creates ./data on first boot and initializes genesis)
+cargo run
+# → nimbus listening on http://127.0.0.1:8545 (data dir: ./data)
+```
+
+Configuration is via two optional environment variables:
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `NIMBUS_DATA_DIR` | `./data` | Storage directory (delete it to reset the chain) |
+| `NIMBUS_ADDR` | `127.0.0.1:8545` | HTTP listen address |
+
+On first boot the node writes a genesis block and pre-funds three well-known
+development accounts (the canonical anvil/hardhat keys — public by design, for
+local use only) with 10,000 ETH each:
+
+| Account | Address |
+|--------:|---------|
+| 0 | `0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266` |
+| 1 | `0x70997970C51812dc3A010C7d01b50e0d17dc79C8` |
+| 2 | `0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC` |
+
+Chain id is **1337**.
+
+### Try it with curl
+
+```bash
+# Balance of dev account 0 (returns 0x21e19e0c9bab2400000 = 10,000 ETH)
+curl -s -X POST http://127.0.0.1:8545 -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBalance",
+       "params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","latest"]}'
+
+# Genesis block
+curl -s -X POST http://127.0.0.1:8545 -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["0x0",false]}'
+```
+
+## Test
+
+```bash
+cargo test                 # all unit + integration tests
+cargo test --test rpc      # just the JSON-RPC integration test
+cargo fmt --check          # formatting gate
+cargo clippy --all-targets -- -D warnings   # lint gate
+```
+
+The integration tests spin up a real node on an ephemeral port and drive it over
+HTTP, so they exercise the full stack (RPC → EVM → storage), not just isolated
+units.
+
+---
+
+## Architecture
+
+Four layers, each with a single responsibility, stacked bottom-up:
+
+```
+            ┌───────────────────────────────────────────────┐
+  HTTP  ───►│  rpc/      axum server, JSON-RPC 2.0 envelope, │
+            │            6 eth_* handlers, spec JSON encoding │
+            └───────────────────────┬───────────────────────┘
+                                    │
+            ┌───────────────────────▼───────────────────────┐
+            │  chain.rs  genesis init, automine (1 tx/block),│
+            │            block/tx/receipt assembly            │
+            └───────────────────────┬───────────────────────┘
+                                    │
+            ┌───────────────────────▼───────────────────────┐
+            │  evm/      revm Database adapter over storage;  │
+            │            tx decode → execute → apply diff     │
+            └───────────────────────┬───────────────────────┘
+                                    │
+            ┌───────────────────────▼───────────────────────┐
+  disk  ◄──►│  storage/  sled trees: accounts, code, slots,  │
+            │            blocks, txs, receipts, chain meta    │
+            └───────────────────────────────────────────────┘
+```
+
+### Modules
+
+- **`storage/`** — the only layer that touches disk. Wraps one `sled` database
+  with a tree per record kind (accounts, contract code by hash, storage slots,
+  blocks by number, a block-hash→number index, transactions, receipts, and
+  metadata). Keys are fixed-width big-endian bytes so tree order matches numeric
+  order; structured values are JSON, code/slot values are raw bytes. Exposes
+  typed get/put/delete plus an explicit `flush()` used at commit points.
+  Because all state lives here, "state survives restarts" is a property of this
+  module alone.
+- **`evm/`** — the execution core. `db.rs` presents storage to revm through its
+  `Database` trait (read-only). `executor.rs` decodes an EIP-2718 transaction,
+  recovers the sender, runs it through revm under a supplied block environment,
+  then writes the resulting state diff (balances, nonces, deployed code, changed
+  slots; selfdestructed/emptied accounts removed) back to storage. It also
+  provides a commit-free `call()` used by `eth_call`.
+- **`chain.rs`** — ties the layers together. Initializes genesis on first boot
+  (idempotent, so reopening preserves state) and mines: each accepted
+  transaction is executed and sealed into its own single-transaction block
+  ("automine"), with the block/tx/receipt persisted and flushed.
+- **`rpc/`** — the HTTP surface. A single `POST /` endpoint parses JSON-RPC 2.0
+  requests, dispatches by method name, and returns spec-shaped results or errors
+  (`error.rs`), with block/receipt/tx JSON built in `encode.rs`. The one
+  mutating method is serialized behind a write lock.
+- **`error.rs`** — `thiserror` error types split by layer (`StorageError`,
+  `ExecutionError`, `NodeError`).
+
+### Data flow: sending a transaction
+
+`eth_sendRawTransaction` → decode + recover signer → build a revm `TxEnv` →
+execute against a `StateDb` view of current storage → apply the state diff →
+assemble a block/tx/receipt → persist and `flush()` → return the tx hash. A
+later `eth_getTransactionReceipt` reads the stored receipt straight back.
+
+---
+
+## Implemented JSON-RPC methods
+
+All six required methods, following the Ethereum JSON-RPC specification:
+
+| Method | Notes |
+|--------|-------|
+| `eth_sendRawTransaction` | Decodes, executes, automines one block, returns the tx hash. A revert still mines and yields a status-0 receipt; only pre-execution rejection is an error. |
+| `eth_getBlockByNumber` | Accepts `latest`/`earliest`/`pending`/`safe`/`finalized` and hex heights; honors the `fullTransactions` flag; returns `null` if absent. |
+| `eth_getBlockByHash` | Lookup by block hash; honors `fullTransactions`; `null` if absent. |
+| `eth_getTransactionReceipt` | Full spec receipt (status, gas, logs, bloom, contract address); `null` if unknown. |
+| `eth_getBalance` | Balance at latest state, as a hex quantity. |
+| `eth_call` | Builds a message from a `TransactionRequest`, executes without committing, returns output bytes; nonce/base-fee checks relaxed for reads. |
+
+Standard JSON-RPC error codes are returned: `-32700` parse error, `-32600`
+invalid request, `-32601` method not found, `-32602` invalid params, `-32603`
+internal error, and `-32000` for execution errors.
+
+---
+
+## Design decisions
+
+Choices made where the brief left room, kept as simple as correctness allows:
+
+- **Single crate, four modules** — right-sized for a one-night assessment; no
+  workspace ceremony.
+- **Automine** — one transaction per block, executed immediately on submission
+  (like anvil/hardhat's default). Satisfies "mine blocks" without a mempool or
+  block-building scheduler.
+- **Zero base fee** — blocks set `baseFee = 0` so any validly-signed transaction
+  clears the fee check. Gas is still charged to the sender (balances change
+  observably); the 1559 max/priority split and access lists are collapsed to a
+  single effective gas price. Exact gas accounting is therefore simplified — the
+  tests assert receipt status and state changes, not precise gas numbers.
+- **Cancun hardfork** — pinned explicitly rather than tracking revm's newest
+  default fork, for stable and predictable execution semantics.
+- **Latest-state queries only** — no historical state tries. Block *lookups* by
+  any height work, but `eth_getBalance`/`eth_call` evaluate against current
+  state; a historical block tag is accepted syntactically and treated as latest.
+- **Single-writer concurrency** — the mutating path (execute + mine) is
+  serialized behind one async lock; reads hit shared storage directly. This is
+  the boundary that a parallel-execution bonus would replace.
+- **Single (non-batch) JSON-RPC requests** — batch arrays are not handled.
+- **Simplified block header** — Merkle roots (state/transactions/receipts) are
+  left at their defaults rather than computed; the header shape is spec-valid,
+  and the block hash is the real keccak of the header as stored. Full historical
+  trie computation is unnecessary for a single-node dev chain.
+- **Full-transaction objects omit `v`/`r`/`s`** — no required flow consumes the
+  signature components; the economically meaningful fields are all present.
+- **Deterministic timestamps** — each block's timestamp is its parent's plus
+  one, keeping mining reproducible and independent of the wall clock.
+
+---
+
+## Out of scope
+
+Deliberately not implemented, to protect quality on the core requirements under
+a deadline:
+
+- **Node distribution** (bonus) — connecting multiple nodes into a network and
+  replicating blocks/state. Not started.
+- **Parallel execution** (bonus) — concurrent transaction execution with
+  read/write-conflict handling and a throughput benchmark. Not started; the
+  single-writer lock in `rpc/` is exactly the seam this would replace.
+
+These are the two bonus items from the brief. Everything in the core
+requirements (the six RPC methods, real EVM execution with persisted bytecode
+and storage slots, durable state across restarts, and the mandatory automated
+test) is in scope.
+
+---
+
+## What's remaining
+
+- **Phase 4** — the mandatory end-to-end integration test: deploy a contract via
+  `eth_sendRawTransaction`, interact with it, mine, verify the receipt and the
+  updated state, then shut the node down, reopen the same data directory, and
+  confirm all state (blocks, receipts, code, slots, balances) persisted across
+  the restart.
+- **Phase 5** — final documentation polish and a last full quality pass
+  (`fmt` + `clippy -D warnings` + `test`), plus a closing summary of known gaps
+  and next steps.
