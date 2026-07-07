@@ -2,43 +2,49 @@
 
 Recorded **2026-07-07**, toolchain `cargo 1.96.1`, platform macOS (darwin).
 
-Summary of the full quality gate across all phases built so far (0–3):
+Summary of the full quality gate across all phases built so far (0–4):
 
 | Gate | Command | Result |
 |------|---------|--------|
 | Build | `cargo build` | ✅ compiles |
-| Unit + integration tests | `cargo test` | ✅ **8 passed, 0 failed** |
+| Unit + integration tests | `cargo test` | ✅ **10 passed, 0 failed** |
 | Formatting | `cargo fmt --check` | ✅ no diffs |
 | Lint | `cargo clippy --all-targets -- -D warnings` | ✅ no issues |
 | Manual smoke | node binary + `curl` | ✅ responses correct |
 
 All tests are deterministic (fixed genesis timestamp, parent-relative block
-timestamps, no wall-clock or randomness) and pass reliably on repeated runs.
+timestamps, no wall-clock or randomness) and pass reliably on repeated runs —
+the Phase 4 integration suite was run 3× back-to-back with identical results.
 
 ---
 
 ## `cargo test` — full output
 
 ```
+     Running unittests src/lib.rs
 running 7 tests
-test storage::tests::code_round_trip ... ok
-test chain::tests::genesis_funds_dev_accounts_and_seals_block_zero ... ok
-test storage::tests::slot_round_trip_and_prefix_delete ... ok
 test storage::tests::account_round_trip ... ok
+test chain::tests::genesis_funds_dev_accounts_and_seals_block_zero ... ok
+test storage::tests::code_round_trip ... ok
+test storage::tests::slot_round_trip_and_prefix_delete ... ok
 test storage::tests::block_by_number_hash_and_latest_pointer ... ok
 test storage::tests::data_survives_reopen ... ok
 test chain::tests::deploy_then_increment_updates_receipt_and_state ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+     Running tests/integration.rs
+running 2 tests
+test full_lifecycle_deploy_interact_mine_verify ... ok
+test state_persists_across_restart ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
 
      Running tests/rpc.rs
 running 1 test
 test send_raw_transaction_then_fetch_receipt_and_block ... ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
 ```
 
-Total: **8 tests passed, 0 failed.**
+Total: **10 tests passed, 0 failed.**
 
 ---
 
@@ -67,6 +73,15 @@ Total: **8 tests passed, 0 failed.**
 |------|----------------|
 | `send_raw_transaction_then_fetch_receipt_and_block` | Boots a real node over HTTP on an ephemeral port and round-trips the API: `eth_getBalance` (funded genesis account), `eth_sendRawTransaction` (deploy the counter), `eth_getTransactionReceipt` (status `0x1`, block `0x1`, `contractAddress` present, `from` correct, `logsBloom` present), and `eth_getBlockByNumber` with `full=true` (block `0x1` carries one full tx object). Also checks error paths: unknown method → `-32601`, and an unknown receipt hash → JSON `null`. |
 
+### Phase 4 — full integration + restart persistence (2 integration tests)
+
+Both drive a real node over HTTP end to end.
+
+| Test | What it proves |
+|------|----------------|
+| `full_lifecycle_deploy_interact_mine_verify` | The mandatory loop: deploy the counter via `eth_sendRawTransaction` (block 1), interact with it via a second signed tx (block 2), confirm the chain tip advanced to `0x2` with one transaction, verify the updated state through `eth_call` (committed counter is 1, so the call re-runs increment and returns `2`), and confirm `eth_getBalance` decreased because gas was charged. |
+| `state_persists_across_restart` | Deploys + increments twice (blocks 1–3, committed counter 2), records balance and block-2 hash, then **shuts the node down and reopens the same data directory in a fresh process**. Asserts every category of state persisted through the RPC surface: chain tip still `0x3`, block lookup by hash still resolves, the deploy receipt and its `contractAddress` survived, contract code + storage slot persisted (`eth_call` returns `3`), and the balance matches exactly. Then mines one more increment — proving the persisted **nonce** (3) is honored, the chain continues to block `0x4`, and the counter advances to `4`. |
+
 ---
 
 ## Manual smoke test (Phase 3)
@@ -94,9 +109,5 @@ $ curl ... eth_bogus []
 
 ## Not yet covered (upcoming phases)
 
-- **Phase 4** will add the mandatory full end-to-end integration test and an
-  explicit **restart-persistence over HTTP** test: mine state, shut the node
-  down, reopen the same data directory, and verify blocks/receipts/code/slots/
-  balances all persisted. (The storage-level reopen is already proven by
-  `data_survives_reopen`; Phase 4 proves it end-to-end through the RPC surface.)
-- **Phase 5** will re-run the full gate one final time and record the result.
+- **Phase 5** will re-run the full gate one final time and record the result,
+  alongside the final documentation pass.

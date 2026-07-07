@@ -24,8 +24,8 @@ The build is executed in phases; each phase ends green (compiles, tests pass,
 | 1 | Cargo scaffold + sled-backed storage layer | ✅ Done |
 | 2 | revm-backed EVM execution + block mining (automine) | ✅ Done |
 | 3 | HTTP JSON-RPC 2.0 server (6 `eth_*` methods) | ✅ Done |
-| 4 | Full integration test + restart-persistence test | ⏳ Next |
-| 5 | Documentation polish + final quality pass | ⏳ Upcoming |
+| 4 | Full integration test + restart-persistence test | ✅ Done |
+| 5 | Documentation polish + final quality pass | ⏳ Next |
 
 Current test results are recorded in [`TEST_RESULTS.md`](./TEST_RESULTS.md).
 
@@ -230,11 +230,14 @@ test) is in scope.
 
 ## What's remaining
 
-- **Phase 4** — the mandatory end-to-end integration test: deploy a contract via
-  `eth_sendRawTransaction`, interact with it, mine, verify the receipt and the
-  updated state, then shut the node down, reopen the same data directory, and
-  confirm all state (blocks, receipts, code, slots, balances) persisted across
-  the restart.
 - **Phase 5** — final documentation polish and a last full quality pass
   (`fmt` + `clippy -D warnings` + `test`), plus a closing summary of known gaps
   and next steps.
+
+Phase 4 (done) added the mandatory end-to-end integration test — deploy a
+contract via `eth_sendRawTransaction`, interact with it, mine, verify the
+receipt and updated state via `eth_call` — plus a restart-persistence test that
+shuts the node down, reopens the same data directory, and confirms all state
+(chain tip, blocks by number and hash, receipts, contract code, storage slots,
+balances, and account nonces) persisted, then continues mining on the restored
+chain. Both run over real HTTP. See [`TEST_RESULTS.md`](./TEST_RESULTS.md).
