@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 alloy-consensus = { version = "2.1.1", features = ["serde", "k256"] }
+alloy-eips = "2.1.1"
 alloy-primitives = { version = "1.6.0", features = ["serde"] }
 alloy-rpc-types = "2.1.1"
 axum = "0.8.9"
@@ -16,5 +17,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
+alloy-signer = "2.1.1"
 alloy-signer-local = "2.1.1"
 tempfile = "3"

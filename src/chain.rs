@@ -1,0 +1,353 @@
+//! Chain orchestration: genesis initialization and block production.
+//!
+//! [`Chain`] ties the storage and EVM layers together into the node's core
+//! state machine. It owns the invariant that there is always a genesis block,
+//! pre-funds a set of development accounts on first boot, and turns incoming
+//! transactions into mined blocks.
+//!
+//! Mining model: **automine**. Each accepted transaction is executed
+//! immediately and sealed into its own single-transaction block, the way
+//! anvil/hardhat behave by default. This satisfies the "mine blocks"
+//! requirement without a mempool or block-building scheduler — deliberately
+//! out of scope for this assessment.
+
+use std::sync::Arc;
+
+use alloy_consensus::Header;
+use alloy_primitives::{Address, B256, Bytes, U256, address};
+use revm::primitives::KECCAK_EMPTY;
+
+use crate::error::NodeError;
+use crate::evm::executor::{self, BlockContext};
+use crate::storage::Storage;
+use crate::storage::types::{AccountRecord, StoredBlock, StoredReceipt, StoredTx};
+
+/// Development chain id. 1337 is the long-standing convention for local dev
+/// chains (ganache/hardhat), so standard tooling and signers Just Work.
+pub const CHAIN_ID: u64 = 1337;
+
+/// Per-block gas limit. 30M matches Ethereum mainnet, comfortably large for
+/// any single deploy/call this node will see.
+pub const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+
+/// Address credited with gas fees. A fixed, obviously-fake coinbase keeps
+/// block production deterministic (no miner selection to model).
+pub const COINBASE: Address = address!("0000000000000000000000000000000000000000");
+
+/// Timestamp stamped on the genesis block. Fixed so a fresh chain is
+/// byte-for-byte reproducible across runs (important for deterministic tests).
+const GENESIS_TIMESTAMP: u64 = 1_700_000_000;
+
+/// Well-known development accounts, pre-funded at genesis.
+///
+/// These are the canonical anvil/hardhat test addresses; their private keys are
+/// public, which is exactly the point — tests and manual `curl` sessions can
+/// sign transactions from them without any key management. Never use on a real
+/// network.
+pub const DEV_ACCOUNTS: [Address; 3] = [
+    address!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266"),
+    address!("70997970c51812dc3a010c7d01b50e0d17dc79c8"),
+    address!("3c44cdddb6a900fa2b585dd299e03d12fa4293bc"),
+];
+
+/// Genesis balance per dev account: 10,000 ETH, ample for gas in any test.
+fn genesis_balance() -> U256 {
+    // 10_000 * 10^18 wei.
+    U256::from(10_000u64) * U256::from(1_000_000_000_000_000_000u128)
+}
+
+/// The node's chain state machine over a shared [`Storage`].
+///
+/// Holds an [`Arc`] so the eventual RPC layer can share one chain across async
+/// handlers. Write operations are expected to be serialized by the caller (a
+/// single-writer mutex at the RPC boundary); the type itself does no locking,
+/// keeping the mining path straightforward.
+pub struct Chain {
+    storage: Arc<Storage>,
+}
+
+impl Chain {
+    /// Open a chain over `storage`, initializing genesis if this is a fresh DB.
+    ///
+    /// Idempotent: reopening an existing chain detects the genesis block and
+    /// leaves all persisted state untouched, which is what makes node restarts
+    /// preserve state.
+    pub fn open(storage: Arc<Storage>) -> Result<Self, NodeError> {
+        let chain = Self { storage };
+        chain.init_genesis()?;
+        Ok(chain)
+    }
+
+    /// Borrow the underlying storage (used by RPC read handlers in Phase 3).
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// Write the genesis block and fund dev accounts, unless already present.
+    fn init_genesis(&self) -> Result<(), NodeError> {
+        if self.storage.latest_block_number()?.is_some() {
+            return Ok(()); // Chain already initialized; preserve existing state.
+        }
+
+        for address in DEV_ACCOUNTS {
+            self.storage.put_account(
+                &address,
+                &AccountRecord {
+                    balance: genesis_balance(),
+                    nonce: 0,
+                    code_hash: KECCAK_EMPTY,
+                },
+            )?;
+        }
+
+        let header = Header {
+            number: 0,
+            timestamp: GENESIS_TIMESTAMP,
+            gas_limit: BLOCK_GAS_LIMIT,
+            beneficiary: COINBASE,
+            ..Default::default()
+        };
+        self.storage.put_block(&StoredBlock {
+            header,
+            tx_hashes: vec![],
+        })?;
+        self.storage.flush()?;
+        Ok(())
+    }
+
+    /// Execute one raw transaction and seal it into a new block (automine).
+    ///
+    /// Returns the transaction hash on success. Execution failures (bad nonce,
+    /// insufficient funds, undecodable bytes) propagate as errors and produce no
+    /// block; a *revert* is not a failure here — it mines normally with a
+    /// status-0 receipt.
+    pub fn mine_transaction(&self, raw: Bytes) -> Result<B256, NodeError> {
+        let parent = self.tip()?;
+        let number = parent.header.number + 1;
+        // Monotonic, parent-relative timestamp keeps mining deterministic and
+        // independent of wall-clock (also required in sandboxes without a clock).
+        let timestamp = parent.header.timestamp + 1;
+
+        let ctx = BlockContext {
+            number,
+            timestamp,
+            beneficiary: COINBASE,
+            gas_limit: BLOCK_GAS_LIMIT,
+            basefee: 0,
+        };
+
+        // Execute + persist state diff. On error, nothing below runs, so no
+        // partial block is recorded.
+        let exec = executor::execute(&self.storage, &raw, &ctx, CHAIN_ID)?;
+
+        let header = Header {
+            parent_hash: parent.header.hash_slow(),
+            number,
+            timestamp,
+            gas_used: exec.gas_used,
+            gas_limit: BLOCK_GAS_LIMIT,
+            beneficiary: COINBASE,
+            ..Default::default()
+        };
+        let block_hash = header.hash_slow();
+
+        self.storage.put_block(&StoredBlock {
+            header,
+            tx_hashes: vec![exec.tx_hash],
+        })?;
+        self.storage.put_tx(&StoredTx {
+            hash: exec.tx_hash,
+            raw,
+            sender: exec.sender,
+            block_number: number,
+            block_hash,
+            tx_index: 0,
+        })?;
+        self.storage.put_receipt(&StoredReceipt {
+            tx_hash: exec.tx_hash,
+            tx_index: 0,
+            block_number: number,
+            block_hash,
+            from: exec.sender,
+            to: exec.to,
+            contract_address: exec.contract_address,
+            status: exec.status,
+            gas_used: exec.gas_used,
+            // Single-transaction blocks, so cumulative == this tx's gas.
+            cumulative_gas_used: exec.gas_used,
+            logs: exec.logs,
+        })?;
+        // Durability point: flush so a crash right after mining cannot lose the
+        // block or its state — the restart-persistence guarantee.
+        self.storage.flush()?;
+
+        Ok(exec.tx_hash)
+    }
+
+    /// Fetch the current chain tip, erroring if the chain is in a broken state
+    /// (a latest pointer with no corresponding block).
+    fn tip(&self) -> Result<StoredBlock, NodeError> {
+        let number = self
+            .storage
+            .latest_block_number()?
+            .ok_or_else(|| NodeError::Inconsistent("no genesis block".into()))?;
+        self.storage.get_block_by_number(number)?.ok_or_else(|| {
+            NodeError::Inconsistent(format!("latest pointer references missing block {number}"))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{SignableTransaction, TxLegacy};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::TxKind;
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
+
+    /// Private key of dev account 0 (`0xf39F…2266`). Public by design.
+    const DEV_KEY_0: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+    /// Counter contract. Runtime code, on every call, increments storage slot 0
+    /// and returns the new value:
+    ///
+    /// ```text
+    ///   PUSH1 0x00  SLOAD          ; load slot 0
+    ///   PUSH1 0x01  ADD            ; + 1
+    ///   DUP1                       ; keep a copy to return
+    ///   PUSH1 0x00  SSTORE         ; store back to slot 0
+    ///   PUSH1 0x00  MSTORE         ; write the copy to memory[0]
+    ///   PUSH1 0x20  PUSH1 0x00  RETURN  ; return 32 bytes
+    /// ```
+    ///
+    /// Prefixed with the standard constructor that copies the 18-byte runtime to
+    /// memory and returns it as the deployed code.
+    const COUNTER_DEPLOY_CODE: &str =
+        "6012600c60003960126000f36000546001018060005560005260206000f3";
+
+    /// Sign a legacy transaction from the given signer and return its raw
+    /// EIP-2718 bytes, ready for [`Chain::mine_transaction`].
+    fn sign_raw_tx(signer: &PrivateKeySigner, nonce: u64, to: TxKind, input: Bytes) -> Bytes {
+        let tx = TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            nonce,
+            gas_price: 1_000_000_000, // 1 gwei; sender has ample balance.
+            gas_limit: 1_000_000,
+            to,
+            value: U256::ZERO,
+            input,
+        };
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        Bytes::from(tx.into_signed(signature).encoded_2718())
+    }
+
+    fn new_chain() -> (tempfile::TempDir, Chain) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::open(dir.path()).unwrap());
+        let chain = Chain::open(storage).unwrap();
+        (dir, chain)
+    }
+
+    #[test]
+    fn genesis_funds_dev_accounts_and_seals_block_zero() {
+        let (_dir, chain) = new_chain();
+
+        assert_eq!(chain.storage().latest_block_number().unwrap(), Some(0));
+        for addr in DEV_ACCOUNTS {
+            let acct = chain.storage().get_account(&addr).unwrap().unwrap();
+            assert_eq!(acct.balance, genesis_balance());
+            assert_eq!(acct.nonce, 0);
+        }
+    }
+
+    #[test]
+    fn deploy_then_increment_updates_receipt_and_state() {
+        let (_dir, chain) = new_chain();
+        let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
+        let sender = signer.address();
+
+        // --- Deploy the counter contract (nonce 0). ---
+        let deploy_code = Bytes::from(hex_bytes(COUNTER_DEPLOY_CODE));
+        let deploy_hash = chain
+            .mine_transaction(sign_raw_tx(&signer, 0, TxKind::Create, deploy_code))
+            .unwrap();
+
+        let deploy_receipt = chain.storage().get_receipt(&deploy_hash).unwrap().unwrap();
+        assert!(deploy_receipt.status, "deployment should succeed");
+        assert_eq!(deploy_receipt.block_number, 1);
+        let contract = deploy_receipt
+            .contract_address
+            .expect("deployment yields a contract address");
+
+        // Deployed runtime code is the 18-byte counter body.
+        let deployed = chain.storage().get_account(&contract).unwrap().unwrap();
+        let code = chain
+            .storage()
+            .get_code(&deployed.code_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(code.len(), 18);
+
+        // Slot 0 starts unset (implicit zero).
+        assert!(
+            chain
+                .storage()
+                .get_slot(&contract, &U256::ZERO)
+                .unwrap()
+                .is_none()
+        );
+
+        // --- Call increment (nonce 1). ---
+        let call_hash = chain
+            .mine_transaction(sign_raw_tx(
+                &signer,
+                1,
+                TxKind::Call(contract),
+                Bytes::new(),
+            ))
+            .unwrap();
+
+        let call_receipt = chain.storage().get_receipt(&call_hash).unwrap().unwrap();
+        assert!(call_receipt.status, "increment call should succeed");
+        assert_eq!(call_receipt.block_number, 2);
+        assert_eq!(call_receipt.to, Some(contract));
+
+        // Slot 0 now holds 1.
+        assert_eq!(
+            chain.storage().get_slot(&contract, &U256::ZERO).unwrap(),
+            Some(U256::from(1))
+        );
+
+        // Sender nonce advanced to 2 and balance decreased by gas paid.
+        let sender_acct = chain.storage().get_account(&sender).unwrap().unwrap();
+        assert_eq!(sender_acct.nonce, 2);
+        assert!(
+            sender_acct.balance < genesis_balance(),
+            "gas should be charged"
+        );
+
+        // A second call bumps the counter to 2, proving persisted state is read
+        // back and mutated across blocks.
+        chain
+            .mine_transaction(sign_raw_tx(
+                &signer,
+                2,
+                TxKind::Call(contract),
+                Bytes::new(),
+            ))
+            .unwrap();
+        assert_eq!(
+            chain.storage().get_slot(&contract, &U256::ZERO).unwrap(),
+            Some(U256::from(2))
+        );
+    }
+
+    /// Minimal hex decoder for test fixtures (avoids pulling in a hex crate).
+    fn hex_bytes(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+}

@@ -5,5 +5,7 @@
 //! (Phase 1, this milestone). Node distribution and parallel execution are
 //! explicitly out of scope; see README.
 
+pub mod chain;
 pub mod error;
+pub mod evm;
 pub mod storage;
