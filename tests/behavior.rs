@@ -1,10 +1,3 @@
-//! Behavioral reliability tests: the failure paths and real-world scenarios
-//! that the phase tests don't cover.
-//!
-//! The phase tests prove the happy path works; these prove the node *rejects*
-//! bad input, handles reverts/logs/value-transfers correctly, and serializes
-//! concurrent writes without corrupting the chain. All run over real HTTP.
-
 mod common;
 
 use std::collections::HashSet;
@@ -18,7 +11,6 @@ use common::{
 use nimbus::chain::CHAIN_ID;
 use serde_json::{Value, json};
 
-/// One ETH in wei.
 const ONE_ETH: u128 = 1_000_000_000_000_000_000;
 
 fn genesis_balance() -> U256 {
@@ -36,7 +28,6 @@ async fn block_number(client: &reqwest::Client, url: &str) -> u64 {
     u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
 }
 
-/// Submit a signed raw tx, return its receipt (after automine).
 async fn send_and_receipt(client: &reqwest::Client, url: &str, raw: &str) -> Value {
     let send = rpc_call(client, url, "eth_sendRawTransaction", json!([raw])).await;
     let hash = send["result"]
@@ -54,8 +45,6 @@ async fn invalid_transactions_are_rejected_and_do_not_mine() {
     let dev0: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let poor: PrivateKeySigner = NON_DEV_KEY.parse().unwrap();
 
-    // A helper asserting a raw tx is rejected with an execution error and that
-    // the chain does not advance.
     async fn assert_rejected(client: &reqwest::Client, url: &str, raw: &str) {
         let before = block_number(client, url).await;
         let resp = rpc_call(client, url, "eth_sendRawTransaction", json!([raw])).await;
@@ -74,7 +63,6 @@ async fn invalid_transactions_are_rejected_and_do_not_mine() {
         );
     }
 
-    // Nonce too high (account nonce is 0, tx claims 5).
     assert_rejected(
         &client,
         &url,
@@ -82,7 +70,6 @@ async fn invalid_transactions_are_rejected_and_do_not_mine() {
     )
     .await;
 
-    // Insufficient funds: the signer controls an unfunded account.
     assert_rejected(
         &client,
         &url,
@@ -90,7 +77,6 @@ async fn invalid_transactions_are_rejected_and_do_not_mine() {
     )
     .await;
 
-    // Wrong chain id (signed for 9999, node is 1337) — replay protection.
     assert_rejected(
         &client,
         &url,
@@ -107,10 +93,8 @@ async fn invalid_transactions_are_rejected_and_do_not_mine() {
     )
     .await;
 
-    // Undecodable raw bytes.
     assert_rejected(&client, &url, "0xdeadbeef").await;
 
-    // After all rejections, the chain is still at genesis.
     assert_eq!(block_number(&client, &url).await, 0);
 
     node.shutdown().await;
@@ -124,7 +108,6 @@ async fn reverting_transaction_mines_status_zero_and_rolls_back_state() {
     let url = node.url();
     let dev0: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
 
-    // Deploy a contract whose runtime writes slot 0 = 1 and then reverts.
     let deploy_receipt = send_and_receipt(
         &client,
         &url,
@@ -143,7 +126,6 @@ async fn reverting_transaction_mines_status_zero_and_rolls_back_state() {
         .parse()
         .unwrap();
 
-    // Call it: the call reverts, but the transaction still mines.
     let call_receipt = send_and_receipt(
         &client,
         &url,
@@ -156,7 +138,6 @@ async fn reverting_transaction_mines_status_zero_and_rolls_back_state() {
     );
     assert_eq!(call_receipt["result"]["blockNumber"], "0x2");
 
-    // The SSTORE was rolled back: slot 0 is still zero.
     let slot = rpc_call(
         &client,
         &url,
@@ -170,7 +151,6 @@ async fn reverting_transaction_mines_status_zero_and_rolls_back_state() {
         "reverted storage write must not persist"
     );
 
-    // But the reverted tx still consumed the sender's nonce (now 2).
     let count = rpc_call(
         &client,
         &url,
@@ -199,7 +179,6 @@ async fn value_transfer_between_accounts() {
     let recipient_before = balance(&client, &url, DEV_ADDR_1).await;
     assert_eq!(recipient_before, genesis_balance());
 
-    // Transfer 1 ETH from dev0 to dev1.
     let receipt = send_and_receipt(
         &client,
         &url,
@@ -217,11 +196,9 @@ async fn value_transfer_between_accounts() {
     .await;
     assert_eq!(receipt["result"]["status"], "0x1");
 
-    // Recipient gained exactly 1 ETH.
     let recipient_after = balance(&client, &url, DEV_ADDR_1).await;
     assert_eq!(recipient_after, recipient_before + U256::from(ONE_ETH));
 
-    // Sender lost 1 ETH plus gas.
     let sender_after = balance(&client, &url, &dev0.address().to_string()).await;
     assert!(
         sender_after < sender_before - U256::from(ONE_ETH),
@@ -239,7 +216,6 @@ async fn log_emitting_contract_populates_receipt_logs_and_bloom() {
     let url = node.url();
     let dev0: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
 
-    // Deploy the log emitter.
     let deploy = send_and_receipt(
         &client,
         &url,
@@ -257,7 +233,6 @@ async fn log_emitting_contract_populates_receipt_logs_and_bloom() {
         .parse()
         .unwrap();
 
-    // Call it: the runtime emits a LOG0 carrying the value 42.
     let receipt = send_and_receipt(
         &client,
         &url,
@@ -280,11 +255,9 @@ async fn log_emitting_contract_populates_receipt_logs_and_bloom() {
         logs[0]["topics"].as_array().unwrap().is_empty(),
         "LOG0 has no topics"
     );
-    // Data is the 32-byte word 0x…2a (42).
     let data = logs[0]["data"].as_str().unwrap();
     assert_eq!(data.parse::<U256>().unwrap(), U256::from(42));
 
-    // The receipt's logs bloom is non-zero now that a log was emitted.
     let bloom = receipt["result"]["logsBloom"].as_str().unwrap();
     assert!(
         bloom.trim_start_matches("0x").chars().any(|c| c != '0'),
@@ -303,9 +276,6 @@ async fn concurrent_submissions_serialize_into_distinct_blocks() {
     let dev0: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let sender = dev0.address();
 
-    // Pre-sign 8 self-transfers with sequential nonces, then fire them all at
-    // once. The single write lock must serialize them; whichever succeed must
-    // land in distinct, contiguous blocks with no lost or duplicated numbers.
     const N: u64 = 8;
     let raws: Vec<String> = (0..N)
         .map(|nonce| sign_raw_tx(&dev0, nonce, TxKind::Call(sender), Default::default()))
@@ -329,7 +299,6 @@ async fn concurrent_submissions_serialize_into_distinct_blocks() {
     }
     assert!(!hashes.is_empty(), "at least the nonce-0 tx must succeed");
 
-    // Collect the block number each successful tx mined into.
     let mut blocks = Vec::new();
     for hash in &hashes {
         let receipt = rpc_call(&client, &url, "eth_getTransactionReceipt", json!([hash])).await;
@@ -337,7 +306,6 @@ async fn concurrent_submissions_serialize_into_distinct_blocks() {
         blocks.push(u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap());
     }
 
-    // Invariants that only hold if the write lock prevented races:
     let count = hashes.len() as u64;
     let unique: HashSet<u64> = blocks.iter().copied().collect();
     assert_eq!(
@@ -381,11 +349,9 @@ async fn rpc_edge_cases() {
     let client = reqwest::Client::new();
     let url = node.url();
 
-    // Missing params → invalid params.
     let missing = rpc_call(&client, &url, "eth_getBalance", json!([])).await;
     assert_eq!(missing["error"]["code"], -32602);
 
-    // Malformed address → invalid params.
     let bad_addr = rpc_call(
         &client,
         &url,
@@ -395,7 +361,6 @@ async fn rpc_edge_cases() {
     .await;
     assert_eq!(bad_addr["error"]["code"], -32602);
 
-    // Unknown block number → null (not an error).
     let unknown_block = rpc_call(
         &client,
         &url,
@@ -405,7 +370,6 @@ async fn rpc_edge_cases() {
     .await;
     assert!(unknown_block["result"].is_null());
 
-    // "earliest" resolves to the genesis block.
     let earliest = rpc_call(
         &client,
         &url,
@@ -415,7 +379,6 @@ async fn rpc_edge_cases() {
     .await;
     assert_eq!(earliest["result"]["number"], "0x0");
 
-    // Unknown block hash → null.
     let unknown_hash = rpc_call(
         &client,
         &url,
@@ -431,11 +394,8 @@ async fn rpc_edge_cases() {
     node.shutdown().await;
 }
 
-/// The EIP-1559 fee mechanism is real: the block base fee adjusts with demand,
-/// the priority tip is credited to the coinbase, and the base fee is burned.
 #[tokio::test]
 async fn base_fee_adjusts_and_priority_is_paid_while_base_is_burned() {
-    /// Read a block's `baseFeePerGas` as a `u128`.
     async fn base_fee(client: &reqwest::Client, url: &str, tag: &str) -> u128 {
         let block = rpc_call(client, url, "eth_getBlockByNumber", json!([tag, false])).await;
         let hex = block["result"]["baseFeePerGas"]
@@ -452,7 +412,6 @@ async fn base_fee_adjusts_and_priority_is_paid_while_base_is_burned() {
     let dev1: Address = DEV_ADDR_1.parse().unwrap();
     let coinbase = "0x0000000000000000000000000000000000000000";
 
-    // Balances before any transaction.
     let dev0_before = balance(&client, &url, &dev0.address().to_string()).await;
     let dev1_before = balance(&client, &url, DEV_ADDR_1).await;
     assert_eq!(
@@ -461,15 +420,12 @@ async fn base_fee_adjusts_and_priority_is_paid_while_base_is_burned() {
         "coinbase starts empty"
     );
 
-    // Genesis seeds the base fee at 1 gwei; every block derives its own from the
-    // parent. These blocks are far under the gas target, so the base fee falls.
     let genesis_base_fee = base_fee(&client, &url, "0x0").await;
     assert_eq!(
         genesis_base_fee, 1_000_000_000,
         "genesis base fee is 1 gwei"
     );
 
-    // A value transfer of 1 ETH, priced as a legacy tx at 1 gwei.
     let value = U256::from(ONE_ETH);
     let gas_price = 1_000_000_000u128;
     let receipt = send_and_receipt(
@@ -488,7 +444,6 @@ async fn base_fee_adjusts_and_priority_is_paid_while_base_is_burned() {
     )
     .await;
     assert_eq!(receipt["result"]["status"], "0x1");
-    // The receipt reports the effective price actually paid.
     let effective = receipt["result"]["effectiveGasPrice"].as_str().unwrap();
     assert_eq!(
         u128::from_str_radix(effective.trim_start_matches("0x"), 16).unwrap(),
@@ -496,8 +451,6 @@ async fn base_fee_adjusts_and_priority_is_paid_while_base_is_burned() {
         "a legacy tx pays exactly its gas price"
     );
 
-    // The base fee dropped from genesis to block 1, and keeps dropping while the
-    // chain stays under target: mine one more block and compare.
     let block1_base_fee = base_fee(&client, &url, "0x1").await;
     assert!(
         block1_base_fee < genesis_base_fee,
@@ -524,21 +477,16 @@ async fn base_fee_adjusts_and_priority_is_paid_while_base_is_burned() {
         "the base fee keeps falling while under target"
     );
 
-    // Balances after two transfers of 1 ETH each.
     let dev0_after = balance(&client, &url, &dev0.address().to_string()).await;
     let dev1_after = balance(&client, &url, DEV_ADDR_1).await;
     let coinbase_after = balance(&client, &url, coinbase).await;
 
-    // The recipient received exactly the transferred value (fees don't touch it).
     assert_eq!(
         dev1_after - dev1_before,
         U256::from(2u64) * value,
         "recipient receives the full transferred value"
     );
 
-    // The sender paid the value plus gas; the gas it paid splits into a tip to
-    // the coinbase and a burned base fee. So: coinbase got a real (non-zero) tip,
-    // and the sender's gas cost strictly exceeds that tip — the difference burned.
     let sender_gas_cost = (dev0_before - dev0_after) - U256::from(2u64) * value;
     assert!(coinbase_after > U256::ZERO, "priority tip paid to coinbase");
     assert!(

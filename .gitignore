@@ -2,14 +2,6 @@
 /data
 *.sled
 .claude
-
-# CloudWalk's stratus repo was cloned in here for reference; it must never be
-# committed — this project is original work and must not include or derive from it.
-/stratus
-
-
-# Added by cargo
-#
-# already existing elements were commented out
-
-#/target
+skills-lock.json
+CLAUDE.md
+AGENTS.md

@@ -1,21 +1,3 @@
-//! JSON encoders producing Ethereum-JSON-RPC-shaped responses.
-//!
-//! The node stores compact, internal record types (see
-//! [`crate::storage::types`]); the wire format the spec demands is different and
-//! hex-heavy. Rather than construct alloy's large generic RPC types, we build
-//! the response objects directly here, which keeps full control over the exact
-//! field set and the spec's two distinct hex conventions:
-//!
-//! - **Quantities** (numbers) are minimal-length hex: `0x0`, `0x1a`, no leading
-//!   zeros. Built with [`quantity`] and friends.
-//! - **Data** (hashes, addresses, byte strings) are fixed-length hex and are
-//!   produced by the alloy types' own `serde` implementations via [`json!`].
-//!
-//! Block-header fields are serialized straight from the stored header. The
-//! state, transactions, and receipts roots are all computed for real at mining
-//! time (see [`crate::chain`]), so the header is a faithful commitment to the
-//! block's contents and post-state.
-
 use alloy_consensus::transaction::Transaction;
 use alloy_consensus::{TxEnvelope, TxType};
 use alloy_eips::eip2718::Decodable2718;
@@ -26,33 +8,22 @@ use crate::rpc::error::RpcError;
 use crate::storage::Storage;
 use crate::storage::types::{StoredBlock, StoredReceipt, StoredTx};
 
-/// Encode a `u64` as a minimal-length JSON-RPC quantity string.
 pub fn quantity(n: u64) -> Value {
     Value::String(format!("0x{n:x}"))
 }
 
-/// Encode a `u128` as a minimal-length JSON-RPC quantity string.
 pub fn quantity_u128(n: u128) -> Value {
     Value::String(format!("0x{n:x}"))
 }
 
-/// Encode a [`U256`] as a minimal-length JSON-RPC quantity string.
 pub fn quantity_u256(n: U256) -> Value {
     Value::String(format!("0x{n:x}"))
 }
 
-/// Encode a [`U256`] as a fixed-width 32-byte *data* hex string.
-///
-/// Used for `eth_getStorageAt`, whose result is a 32-byte storage word (data),
-/// not a quantity — so it is zero-padded to 64 hex digits rather than minimized.
 pub fn data_u256(value: U256) -> Value {
     Value::String(format!("0x{value:064x}"))
 }
 
-/// Serialize a block to the `eth_getBlockBy*` response shape.
-///
-/// When `full` is set, the `transactions` array holds full transaction objects;
-/// otherwise it holds their hashes, per the `fullTransactions` flag in the spec.
 pub fn block_to_json(
     block: &StoredBlock,
     full: bool,
@@ -97,27 +68,15 @@ pub fn block_to_json(
     }))
 }
 
-/// Serialize a stored transaction to the `eth_getBlockBy*` full-transaction
-/// object shape.
-///
-/// Fields — including the signature components — are recovered by decoding the
-/// canonical raw bytes, so the object round-trips back to the exact signed
-/// transaction a client submitted. `gasPrice` is the *effective* price the
-/// transaction paid under its block's base fee; typed (EIP-1559) transactions
-/// additionally carry their `maxFeePerGas`/`maxPriorityFeePerGas`.
 pub fn tx_to_json(tx: &StoredTx, storage: &Storage) -> Result<Value, RpcError> {
     let envelope = TxEnvelope::decode_2718(&mut tx.raw.as_ref())
         .map_err(|e| RpcError::internal(format!("stored tx failed to decode: {e}")))?;
 
-    // The effective gas price depends on the base fee of the block that mined it.
     let base_fee = storage
         .get_block_by_number(tx.block_number)?
         .and_then(|block| block.header.base_fee_per_gas)
         .unwrap_or(0);
 
-    // Signature: `r`/`s` are the ECDSA scalars; `yParity` is the recovery bit.
-    // `v` is the legacy-encoded recovery id (EIP-155 for chain-bound legacy txs,
-    // 27/28 otherwise); typed transactions carry `v == yParity` per EIP-2718.
     let signature = envelope.signature();
     let y_parity = signature.v() as u64;
     let v = match envelope.tx_type() {
@@ -148,7 +107,6 @@ pub fn tx_to_json(tx: &StoredTx, storage: &Storage) -> Result<Value, RpcError> {
         "s": quantity_u256(signature.s()),
     });
 
-    // Typed transactions also expose the 1559 fee-cap fields they were signed with.
     if envelope.tx_type() != TxType::Legacy {
         object["maxFeePerGas"] = quantity_u128(envelope.max_fee_per_gas());
         if let Some(tip) = envelope.max_priority_fee_per_gas() {
@@ -159,10 +117,7 @@ pub fn tx_to_json(tx: &StoredTx, storage: &Storage) -> Result<Value, RpcError> {
     Ok(object)
 }
 
-/// Serialize a receipt to the `eth_getTransactionReceipt` response shape.
 pub fn receipt_to_json(receipt: &StoredReceipt, storage: &Storage) -> Result<Value, RpcError> {
-    // effectiveGasPrice isn't stored on the receipt; recover it from the tx,
-    // priced under the base fee of the block that mined it.
     let base_fee = storage
         .get_block_by_number(receipt.block_number)?
         .and_then(|block| block.header.base_fee_per_gas)
@@ -199,7 +154,6 @@ pub fn receipt_to_json(receipt: &StoredReceipt, storage: &Storage) -> Result<Val
     }))
 }
 
-/// Serialize a single log entry with its positional block/transaction context.
 fn log_to_json(log: &Log, receipt: &StoredReceipt, log_index: u64) -> Value {
     json!({
         "address": log.address,
@@ -214,10 +168,6 @@ fn log_to_json(log: &Log, receipt: &StoredReceipt, log_index: u64) -> Value {
     })
 }
 
-/// Compute the 256-byte logs bloom filter over a receipt's logs.
-///
-/// Uses the same m3-2048 scheme as Ethereum receipts so the value is real
-/// rather than a placeholder, even though this node doesn't serve log filters.
 fn logs_bloom(logs: &[Log]) -> Bloom {
     let mut bloom = Bloom::default();
     for log in logs {

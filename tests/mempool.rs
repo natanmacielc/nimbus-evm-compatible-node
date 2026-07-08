@@ -1,11 +1,3 @@
-//! Phase 9: mempool + multi-transaction blocks (`MiningMode::Manual`).
-//!
-//! In manual mode, `eth_sendRawTransaction` pools transactions instead of mining
-//! each one, and an `evm_mine` call seals the whole pool into a single block.
-//! These tests prove that a block can hold many transactions executed in order,
-//! each seeing the effects of the ones before it, with correct per-transaction
-//! receipts (index and cumulative gas).
-
 mod common;
 
 use alloy_primitives::{Address, TxKind, U256};
@@ -18,7 +10,6 @@ use nimbus::chain::CHAIN_ID;
 use nimbus::rpc::MiningMode;
 use serde_json::json;
 
-/// One ETH in wei.
 const ONE_ETH: u128 = 1_000_000_000_000_000_000;
 
 async fn block_number(client: &reqwest::Client, url: &str) -> u64 {
@@ -43,9 +34,6 @@ async fn manual_mode_pools_then_seals_many_txs_into_one_block() {
     let dev1_before = balance(&client, &url, DEV_ADDR_1).await;
     let value = U256::from(ONE_ETH);
 
-    // Submit three transfers with consecutive nonces. They only *all* succeed if
-    // executed in order, each seeing the prior's nonce bump — proof the block's
-    // transactions share an accumulating state view.
     let mut hashes = Vec::new();
     for nonce in 0..3u64 {
         let raw = sign_legacy(
@@ -67,25 +55,20 @@ async fn manual_mode_pools_then_seals_many_txs_into_one_block() {
         );
     }
 
-    // Nothing is mined yet: the transactions are only pooled.
     assert_eq!(
         block_number(&client, &url).await,
         0,
         "pooling must not mine"
     );
 
-    // Seal the pool into one block.
     let mined = rpc_call(&client, &url, "evm_mine", json!([])).await;
     assert_eq!(mined["result"], "0x1", "evm_mine seals block 1");
     assert_eq!(block_number(&client, &url).await, 1);
 
-    // Block 1 holds all three transactions, in submission order.
     let block = rpc_call(&client, &url, "eth_getBlockByNumber", json!(["0x1", true])).await;
     let txs = block["result"]["transactions"].as_array().unwrap();
     assert_eq!(txs.len(), 3, "all three txs are in the one block");
 
-    // Each receipt is in block 1, positioned by index, with strictly increasing
-    // cumulative gas.
     let mut last_cumulative = 0u64;
     for (index, hash) in hashes.iter().enumerate() {
         let receipt = rpc_call(&client, &url, "eth_getTransactionReceipt", json!([hash])).await;
@@ -119,7 +102,6 @@ async fn manual_mode_pools_then_seals_many_txs_into_one_block() {
         last_cumulative = cumulative;
     }
 
-    // The recipient received all three transfers; the sender's nonce advanced by 3.
     assert_eq!(
         balance(&client, &url, DEV_ADDR_1).await - dev1_before,
         U256::from(3u64) * value
@@ -144,11 +126,8 @@ async fn one_block_can_deploy_and_then_call_the_same_contract() {
     let url = node.url();
     let dev0: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
 
-    // The counter contract's address is deterministic from sender + nonce, so we
-    // can target it in the same block that deploys it.
     let contract = dev0.address().create(0);
 
-    // Pool: deploy the counter (nonce 0), then increment it twice (nonces 1, 2).
     let deploy = sign_raw_tx(
         &dev0,
         0,
@@ -161,14 +140,9 @@ async fn one_block_can_deploy_and_then_call_the_same_contract() {
         rpc_call(&client, &url, "eth_sendRawTransaction", json!([raw])).await;
     }
 
-    // Seal all three into one block.
     let mined = rpc_call(&client, &url, "evm_mine", json!([])).await;
     assert_eq!(mined["result"], "0x1");
 
-    // A later call sees a committed counter of 2 (deploy + two increments, all in
-    // block 1), so eth_call — which re-runs increment and discards — returns 3.
-    // This only holds if the increments observed the contract deployed earlier in
-    // the very same block.
     let slot = rpc_call(
         &client,
         &url,
