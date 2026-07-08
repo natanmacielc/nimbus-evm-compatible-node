@@ -12,9 +12,9 @@
 //!   produced by the alloy types' own `serde` implementations via [`json!`].
 //!
 //! Block-header fields are serialized straight from the stored header. The
-//! transactions and receipts roots are computed for real at mining time (see
-//! [`crate::chain`]); the state root is the one root still left at its default,
-//! documented as a scope decision in the README.
+//! state, transactions, and receipts roots are all computed for real at mining
+//! time (see [`crate::chain`]), so the header is a faithful commitment to the
+//! block's contents and post-state.
 
 use alloy_consensus::transaction::Transaction;
 use alloy_consensus::{TxEnvelope, TxType};

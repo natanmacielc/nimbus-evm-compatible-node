@@ -241,6 +241,36 @@ impl Storage {
         put_json(&self.receipts, receipt.tx_hash.as_slice(), receipt)
     }
 
+    // ------------------------------------------------------- full-state scans
+
+    /// Enumerate every stored account as `(address, record)`.
+    ///
+    /// Used to recompute the state root, which must fold in the entire account
+    /// set (not just the accounts a single transaction touched). O(accounts);
+    /// acceptable for a single-node dev chain.
+    pub fn iter_accounts(&self) -> Result<Vec<(Address, AccountRecord)>, StorageError> {
+        let mut out = Vec::new();
+        for entry in self.accounts.iter() {
+            let (key, value) = entry?;
+            out.push((Address::from_slice(&key), serde_json::from_slice(&value)?));
+        }
+        Ok(out)
+    }
+
+    /// Enumerate one account's storage as `(slot, value)` pairs.
+    ///
+    /// Bounded by the address prefix of the composite slot key, so it scans only
+    /// this contract's slots. Used to build the account's storage trie root.
+    pub fn iter_account_slots(&self, address: &Address) -> Result<Vec<(U256, U256)>, StorageError> {
+        let mut out = Vec::new();
+        for entry in self.slots.scan_prefix(address.as_slice()) {
+            let (key, value) = entry?;
+            // Composite key is 20-byte address ‖ 32-byte slot; take the slot half.
+            out.push((U256::from_be_slice(&key[20..]), U256::from_be_slice(&value)));
+        }
+        Ok(out)
+    }
+
     // ------------------------------------------------------------ atomic commit
 
     /// Atomically commit one mined block: its state diff, the block, the block's

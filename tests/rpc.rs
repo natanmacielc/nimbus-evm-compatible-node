@@ -226,6 +226,67 @@ async fn transaction_object_carries_signature_and_block_carries_real_roots() {
 }
 
 #[tokio::test]
+async fn state_root_is_real_and_deterministic() {
+    /// Fetch a block's `stateRoot`.
+    async fn state_root(client: &reqwest::Client, url: &str, tag: &str) -> String {
+        let block = rpc_call(client, url, "eth_getBlockByNumber", json!([tag, false])).await;
+        block["result"]["stateRoot"]
+            .as_str()
+            .expect("block carries a stateRoot")
+            .to_string()
+    }
+
+    // The all-zero hash (a defaulted root) and the empty-trie root — the state
+    // root must be neither, since genesis funds three accounts.
+    let zero = "0x0000000000000000000000000000000000000000000000000000000000000000";
+    let empty_trie = "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421";
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let node_a = TestNode::spawn(dir_a.path()).await;
+    let client = reqwest::Client::new();
+    let url_a = node_a.url();
+    let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
+
+    let genesis_root = state_root(&client, &url_a, "0x0").await;
+    assert_ne!(
+        genesis_root, zero,
+        "genesis state root is computed, not default"
+    );
+    assert_ne!(
+        genesis_root, empty_trie,
+        "genesis funds accounts, so not empty"
+    );
+
+    // Mutating state changes the root.
+    let raw = sign_raw_tx(
+        &signer,
+        0,
+        TxKind::Create,
+        hex_bytes(COUNTER_DEPLOY_CODE).into(),
+    );
+    rpc_call(&client, &url_a, "eth_sendRawTransaction", json!([raw])).await;
+    let block1_root = state_root(&client, &url_a, "0x1").await;
+    assert_ne!(
+        block1_root, genesis_root,
+        "a state change must change the state root"
+    );
+
+    // A second, independent node reaches the identical genesis root — the root is
+    // a deterministic function of state, which is what makes it a cross-node check.
+    let dir_b = tempfile::tempdir().unwrap();
+    let node_b = TestNode::spawn(dir_b.path()).await;
+    let url_b = node_b.url();
+    assert_eq!(
+        state_root(&client, &url_b, "0x0").await,
+        genesis_root,
+        "genesis state root is deterministic across nodes"
+    );
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
 async fn additional_read_methods() {
     let dir = tempfile::tempdir().unwrap();
     let node = TestNode::spawn(dir.path()).await;

@@ -11,19 +11,23 @@
 //! requirement without a mempool or block-building scheduler — deliberately
 //! out of scope for this assessment.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use alloy_consensus::proofs::{calculate_receipt_root, calculate_transaction_root};
-use alloy_consensus::{Eip658Value, Header, Receipt, ReceiptEnvelope, TxEnvelope};
+use alloy_consensus::proofs::{
+    calculate_receipt_root, calculate_transaction_root, state_root_unhashed, storage_root_unhashed,
+};
+use alloy_consensus::{EMPTY_ROOT_HASH, Eip658Value, Header, Receipt, ReceiptEnvelope, TxEnvelope};
 use alloy_eips::eip1559::{BaseFeeParams, calc_next_block_base_fee};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256, address};
+use alloy_trie::TrieAccount;
 use revm::primitives::KECCAK_EMPTY;
 
 use crate::error::NodeError;
 use crate::evm::executor::{self, BlockContext};
 use crate::storage::Storage;
-use crate::storage::types::{AccountRecord, StoredBlock, StoredReceipt, StoredTx};
+use crate::storage::types::{AccountRecord, StateDiff, StoredBlock, StoredReceipt, StoredTx};
 
 /// Development chain id. 1337 is the long-standing convention for local dev
 /// chains (ganache/hardhat), so standard tooling and signers Just Work.
@@ -108,11 +112,16 @@ impl Chain {
             )?;
         }
 
+        // State root over the just-funded accounts (now on disk, so the scan sees
+        // them). The empty diff means "no pending changes".
+        let state_root = state_root_after(&self.storage, &StateDiff::default())?;
+
         let header = Header {
             number: 0,
             timestamp: GENESIS_TIMESTAMP,
             gas_limit: BLOCK_GAS_LIMIT,
             beneficiary: COINBASE,
+            state_root,
             // Seed the EIP-1559 base fee so block 1 has a parent value to adjust.
             base_fee_per_gas: Some(INITIAL_BASE_FEE),
             ..Default::default()
@@ -166,6 +175,11 @@ impl Chain {
         // 2718-encoded items) rather than left at the header's zero defaults.
         let transactions_root = transactions_root(&raw)?;
         let receipts_root = receipts_root(&exec);
+        // Real post-execution state root: current on-disk state with this block's
+        // diff overlaid. Computed before the commit (which hasn't written the diff
+        // yet), so it captures the state this block produces without breaking the
+        // atomic-commit guarantee.
+        let state_root = state_root_after(&self.storage, &diff)?;
 
         let header = Header {
             parent_hash: parent.header.hash_slow(),
@@ -175,6 +189,7 @@ impl Chain {
             gas_limit: BLOCK_GAS_LIMIT,
             beneficiary: COINBASE,
             base_fee_per_gas: Some(basefee),
+            state_root,
             transactions_root,
             receipts_root,
             ..Default::default()
@@ -273,6 +288,81 @@ fn receipts_root(exec: &executor::Execution) -> B256 {
     };
     let envelope = ReceiptEnvelope::Legacy(receipt.with_bloom());
     calculate_receipt_root(std::slice::from_ref(&envelope))
+}
+
+/// Compute the Ethereum state root over the current on-disk state with `diff`
+/// overlaid — i.e. the state that will exist *after* this block commits.
+///
+/// It folds in the entire account set (a state root is a commitment to all
+/// accounts, not just the ones a transaction touched), giving each account its
+/// own storage-trie root. Computing it from disk + overlay, rather than after
+/// writing the diff, keeps the block's write atomic (the diff and the block that
+/// records its root land together). O(state) per block — fine at dev-chain scale;
+/// a real node keeps an incremental in-memory trie instead.
+fn state_root_after(storage: &Storage, diff: &StateDiff) -> Result<B256, NodeError> {
+    // Accounts: the on-disk set with the diff's upserts/deletes applied.
+    let mut accounts: BTreeMap<Address, AccountRecord> =
+        storage.iter_accounts()?.into_iter().collect();
+    for address in &diff.account_deletes {
+        accounts.remove(address);
+    }
+    for (address, record) in &diff.account_upserts {
+        accounts.insert(*address, record.clone());
+    }
+
+    let mut entries = Vec::with_capacity(accounts.len());
+    for (address, record) in accounts {
+        let storage_root = storage_root_after(storage, &address, diff)?;
+        entries.push((
+            address,
+            TrieAccount {
+                nonce: record.nonce,
+                balance: record.balance,
+                storage_root,
+                code_hash: record.code_hash,
+            },
+        ));
+    }
+
+    Ok(state_root_unhashed(entries))
+}
+
+/// Compute one account's storage-trie root over its on-disk slots with `diff`
+/// overlaid. Returns the empty-trie root for an account with no storage.
+fn storage_root_after(
+    storage: &Storage,
+    address: &Address,
+    diff: &StateDiff,
+) -> Result<B256, NodeError> {
+    // A selfdestruct wipe discards all prior slots; only same-block writes remain.
+    let wiped = diff.storage_wipes.contains(address);
+    let mut slots: BTreeMap<U256, U256> = if wiped {
+        BTreeMap::new()
+    } else {
+        storage.iter_account_slots(address)?.into_iter().collect()
+    };
+
+    if !wiped {
+        for (slot_address, slot) in &diff.slot_deletes {
+            if slot_address == address {
+                slots.remove(slot);
+            }
+        }
+    }
+    for (slot_address, slot, value) in &diff.slot_upserts {
+        if slot_address == address {
+            slots.insert(*slot, *value);
+        }
+    }
+
+    if slots.is_empty() {
+        return Ok(EMPTY_ROOT_HASH);
+    }
+
+    let hashed = slots
+        .into_iter()
+        .map(|(slot, value)| (B256::from(slot.to_be_bytes::<32>()), value));
+    Ok(storage_root_unhashed(hashed))
 }
 
 #[cfg(test)]

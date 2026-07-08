@@ -8,6 +8,7 @@ alloy-consensus = { version = "2.1.1", features = ["serde", "k256"] }
 alloy-eips = "2.1.1"
 alloy-primitives = { version = "1.6.0", features = ["serde"] }
 alloy-rpc-types = "2.1.1"
+alloy-trie = "0.9.5"
 axum = "0.8.9"
 revm = { version = "41.0.0", features = ["optional_no_base_fee"] }
 serde = { version = "1", features = ["derive"] }

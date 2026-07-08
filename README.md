@@ -28,7 +28,7 @@ The build is executed in phases; each phase ends green (compiles, tests pass,
 | 5 | Documentation polish + final quality pass | ✅ Done |
 
 All five phases are complete. The node builds clean, passes `cargo fmt --check`
-and `cargo clippy --all-targets -- -D warnings`, and all 22 tests pass.
+and `cargo clippy --all-targets -- -D warnings`, and all 23 tests pass.
 
 Current test results are recorded in [`TEST_RESULTS.md`](./TEST_RESULTS.md).
 
@@ -253,9 +253,6 @@ Choices made where the brief left room, kept as simple as correctness allows:
   one fee-adjacent input still ignored.
 - **Cancun hardfork** — pinned explicitly rather than tracking revm's newest
   default fork, for stable and predictable execution semantics.
-- **Latest-state queries only** — no historical state tries. Block *lookups* by
-  any height work, but `eth_getBalance`/`eth_call` evaluate against current
-  state; a historical block tag is accepted syntactically and treated as latest.
 - **Single-writer concurrency** — the mutating path (execute + mine) is
   serialized behind one async lock; reads hit shared storage directly. This is
   the boundary that a parallel-execution bonus would replace.
@@ -264,11 +261,18 @@ Choices made where the brief left room, kept as simple as correctness allows:
   Execution produces a diff but writes nothing; persistence is the storage
   layer's job. A crash mid-mine therefore leaves either the whole block or none
   of it — never state applied without the block that produced it.
-- **Simplified block header** — the transactions and receipts roots are computed
-  for real (Merkle-Patricia tries of the 2718-encoded items, as Ethereum does).
-  The **state root** is the one root still left at its default: computing it
-  requires a full account trie, which is the historical-state upgrade below and
-  unnecessary for a single-node dev chain's current-state queries.
+- **Real block-header roots** — the transactions, receipts, *and* state roots are
+  all computed the way Ethereum computes them (Merkle-Patricia tries; the state
+  root is a secure trie over every account, each with its own storage-trie root).
+  The state root is recomputed from disk + the block's diff each block — O(state)
+  per block, which is fine at dev-chain scale; a production node keeps an
+  incremental in-memory trie instead. This makes the header a faithful commitment
+  to the post-state and gives a single value that two nodes can compare to prove
+  they agree (the seam the distribution bonus builds on).
+- **Latest-state queries only** — the *current* state root is real, but there are
+  no historical state tries, so `eth_getBalance`/`eth_call`/`eth_getStorageAt`
+  answer against latest; a historical block tag is accepted syntactically and
+  treated as latest. (Block lookups by any height work.)
 - **Deterministic timestamps** — each block's timestamp is its parent's plus
   one, keeping mining reproducible and independent of the wall clock.
 
@@ -302,10 +306,9 @@ restarts — all verified end-to-end over HTTP (see
 
 Given more time, in rough priority order, I would:
 
-1. **State root + historical state.** Add an account trie so the header's
-   `stateRoot` is computed for real, then persist historical roots so
-   `eth_getBalance`/`eth_call`/`eth_getStorageAt` can answer for past blocks, not
-   just latest.
+1. **Historical state.** The current-state root is already real; persist the
+   trie nodes (content-addressed) so `eth_getBalance`/`eth_call`/`eth_getStorageAt`
+   can answer against a past block's root, not just latest.
 2. **Mempool + multi-tx blocks.** Replace automine with a mempool and a block
    builder that bundles multiple transactions per block (the prerequisite for a
    meaningful parallel-execution benchmark).
@@ -313,12 +316,13 @@ Given more time, in rough priority order, I would:
    from the single-writer lock in `rpc/` as the seam to parallelize behind, and
    from the now-pure execute→diff→commit split as the seam to replicate behind.
 
-Already addressed: blocks carry a **real EIP-1559 base fee** (adjusted per block,
-priority tip paid to the coinbase, base fee burned); the per-block writes (state
-diff + block + tx + receipt + tip) now commit in a **single atomic `sled`
-transaction**; the header's **transactions and receipts roots** are computed for
-real; full-transaction objects now carry **`v`/`r`/`s`/`yParity`**; the JSON-RPC
-server handles
+Already addressed: the header's **state, transactions, and receipts roots** are
+all computed for real (the state root is a secure account trie, each account
+carrying its own storage-trie root); blocks carry a **real EIP-1559 base fee**
+(adjusted per block, priority tip paid to the coinbase, base fee burned); the
+per-block writes (state diff + block + tx + receipt + tip) now commit in a
+**single atomic `sled` transaction**; full-transaction objects now carry
+**`v`/`r`/`s`/`yParity`**; the JSON-RPC server handles
 **batch** request arrays; `eth_call` returns a proper "execution reverted" error
 instead of a silent empty success; the common wallet-connect read methods
 (`eth_chainId`, `eth_blockNumber`, `eth_getTransactionByHash`,
