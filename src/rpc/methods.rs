@@ -127,8 +127,9 @@ pub async fn block_number(state: &AppState, _params: &Value) -> Result<Value, Rp
 /// `eth_getTransactionByHash`: the full transaction object, or `null`.
 pub async fn get_transaction_by_hash(state: &AppState, params: &Value) -> Result<Value, RpcError> {
     let hash = parse_b256(params, 0)?;
-    match state.chain.storage().get_tx(&hash)? {
-        Some(tx) => tx_to_json(&tx),
+    let storage = state.chain.storage();
+    match storage.get_tx(&hash)? {
+        Some(tx) => tx_to_json(&tx, storage),
         None => Ok(Value::Null),
     }
 }

@@ -13,11 +13,11 @@
 //!    the block it produces (see [`crate::storage::Storage::commit_block`]).
 //!
 //! Design choices (documented in the README):
-//! - **Fee model.** The block base fee is zero and we pass the transaction's
-//!   *effective* gas price straight to revm, dropping the 1559 max/priority
-//!   split and any access list. Gas is still charged to the sender (so balances
-//!   change observably), but exact gas accounting is intentionally simplified —
-//!   we assert receipt status and state, not precise gas, in tests.
+//! - **Fee model.** Blocks carry a real EIP-1559 base fee (see [`crate::chain`]).
+//!   Each transaction's max-fee and max-priority-fee are passed through to revm,
+//!   which computes the effective price, burns the base fee, and credits the
+//!   priority tip to the block's coinbase. Legacy transactions map cleanly onto
+//!   this (max fee == gas price, no separate tip). Access lists are still ignored.
 //! - **Reverts are not errors.** A transaction that reverts executed
 //!   successfully from the node's perspective: its nonce/gas effects are applied
 //!   and it yields a status-0 receipt. Only pre-execution rejection (bad nonce,
@@ -104,7 +104,7 @@ pub fn execute(
     let tx_hash = keccak256(raw);
 
     // 2. Translate into revm's transaction and block environments.
-    let tx_env = build_tx_env(&envelope, sender, ctx);
+    let tx_env = build_tx_env(&envelope, sender);
     let block_env = build_block_env(ctx);
 
     let mut evm = Context::mainnet()
@@ -161,9 +161,11 @@ pub fn call(
             cfg.chain_id = chain_id;
             cfg.spec = SpecId::CANCUN;
             // A call is not a real transaction: skip the nonce check so a
-            // read-only query never fails on a nonce it doesn't care about.
-            // (The base fee is already zero, so no fee check needs disabling.)
+            // read-only query never fails on a nonce it doesn't care about, and
+            // skip the base-fee check so a caller need not supply a gas price
+            // that clears the block's base fee (geth's `eth_call` behaves the same).
             cfg.disable_nonce_check = true;
+            cfg.disable_base_fee = true;
         })
         .build_mainnet();
     evm.set_block(build_block_env(ctx));
@@ -183,13 +185,17 @@ pub fn call(
 }
 
 /// Build a revm [`TxEnv`] from a decoded envelope and recovered sender.
-fn build_tx_env(envelope: &TxEnvelope, sender: Address, ctx: &BlockContext) -> TxEnv {
+fn build_tx_env(envelope: &TxEnvelope, sender: Address) -> TxEnv {
     TxEnv::builder()
         .caller(sender)
         .gas_limit(envelope.gas_limit())
-        // Collapse the 1559 max/priority pair to a single effective price under
-        // this block's (zero) base fee; legacy txs pass their gas price through.
-        .gas_price(envelope.effective_gas_price(Some(ctx.basefee)))
+        // Honor the real 1559 split: `gas_price` is the max fee per gas and
+        // `gas_priority_fee` the max priority tip. revm derives the effective
+        // price under the block's base fee, burns the base fee, and pays the tip
+        // to the coinbase. Legacy txs report `max_fee == gas_price` and no tip,
+        // which revm treats as a flat-priced transaction.
+        .gas_price(envelope.max_fee_per_gas())
+        .gas_priority_fee(envelope.max_priority_fee_per_gas())
         .kind(envelope.kind())
         .value(envelope.value())
         .data(envelope.input().clone())

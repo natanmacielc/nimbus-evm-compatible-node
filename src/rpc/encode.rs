@@ -65,7 +65,7 @@ pub fn block_to_json(
         let mut objects = Vec::with_capacity(block.tx_hashes.len());
         for tx_hash in &block.tx_hashes {
             if let Some(tx) = storage.get_tx(tx_hash)? {
-                objects.push(tx_to_json(&tx)?);
+                objects.push(tx_to_json(&tx, storage)?);
             }
         }
         Value::Array(objects)
@@ -102,10 +102,18 @@ pub fn block_to_json(
 ///
 /// Fields — including the signature components — are recovered by decoding the
 /// canonical raw bytes, so the object round-trips back to the exact signed
-/// transaction a client submitted.
-pub fn tx_to_json(tx: &StoredTx) -> Result<Value, RpcError> {
+/// transaction a client submitted. `gasPrice` is the *effective* price the
+/// transaction paid under its block's base fee; typed (EIP-1559) transactions
+/// additionally carry their `maxFeePerGas`/`maxPriorityFeePerGas`.
+pub fn tx_to_json(tx: &StoredTx, storage: &Storage) -> Result<Value, RpcError> {
     let envelope = TxEnvelope::decode_2718(&mut tx.raw.as_ref())
         .map_err(|e| RpcError::internal(format!("stored tx failed to decode: {e}")))?;
+
+    // The effective gas price depends on the base fee of the block that mined it.
+    let base_fee = storage
+        .get_block_by_number(tx.block_number)?
+        .and_then(|block| block.header.base_fee_per_gas)
+        .unwrap_or(0);
 
     // Signature: `r`/`s` are the ECDSA scalars; `yParity` is the recovery bit.
     // `v` is the legacy-encoded recovery id (EIP-155 for chain-bound legacy txs,
@@ -120,7 +128,7 @@ pub fn tx_to_json(tx: &StoredTx) -> Result<Value, RpcError> {
         _ => y_parity,
     };
 
-    Ok(json!({
+    let mut object = json!({
         "hash": tx.hash,
         "nonce": quantity(envelope.nonce()),
         "blockHash": tx.block_hash,
@@ -130,7 +138,7 @@ pub fn tx_to_json(tx: &StoredTx) -> Result<Value, RpcError> {
         "to": envelope.to(),
         "value": quantity_u256(envelope.value()),
         "gas": quantity(envelope.gas_limit()),
-        "gasPrice": quantity_u128(envelope.effective_gas_price(Some(0))),
+        "gasPrice": quantity_u128(envelope.effective_gas_price(Some(base_fee))),
         "input": envelope.input(),
         "chainId": envelope.chain_id().map(quantity),
         "type": quantity(envelope.tx_type() as u64),
@@ -138,15 +146,30 @@ pub fn tx_to_json(tx: &StoredTx) -> Result<Value, RpcError> {
         "yParity": quantity(y_parity),
         "r": quantity_u256(signature.r()),
         "s": quantity_u256(signature.s()),
-    }))
+    });
+
+    // Typed transactions also expose the 1559 fee-cap fields they were signed with.
+    if envelope.tx_type() != TxType::Legacy {
+        object["maxFeePerGas"] = quantity_u128(envelope.max_fee_per_gas());
+        if let Some(tip) = envelope.max_priority_fee_per_gas() {
+            object["maxPriorityFeePerGas"] = quantity_u128(tip);
+        }
+    }
+
+    Ok(object)
 }
 
 /// Serialize a receipt to the `eth_getTransactionReceipt` response shape.
 pub fn receipt_to_json(receipt: &StoredReceipt, storage: &Storage) -> Result<Value, RpcError> {
-    // effectiveGasPrice isn't stored on the receipt; recover it from the tx.
+    // effectiveGasPrice isn't stored on the receipt; recover it from the tx,
+    // priced under the base fee of the block that mined it.
+    let base_fee = storage
+        .get_block_by_number(receipt.block_number)?
+        .and_then(|block| block.header.base_fee_per_gas)
+        .unwrap_or(0);
     let effective_gas_price = match storage.get_tx(&receipt.tx_hash)? {
         Some(tx) => TxEnvelope::decode_2718(&mut tx.raw.as_ref())
-            .map(|e| e.effective_gas_price(Some(0)))
+            .map(|e| e.effective_gas_price(Some(base_fee)))
             .unwrap_or(0),
         None => 0,
     };

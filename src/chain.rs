@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use alloy_consensus::proofs::{calculate_receipt_root, calculate_transaction_root};
 use alloy_consensus::{Eip658Value, Header, Receipt, ReceiptEnvelope, TxEnvelope};
+use alloy_eips::eip1559::{BaseFeeParams, calc_next_block_base_fee};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256, address};
 use revm::primitives::KECCAK_EMPTY;
@@ -39,6 +40,11 @@ pub const COINBASE: Address = address!("0000000000000000000000000000000000000000
 /// Timestamp stamped on the genesis block. Fixed so a fresh chain is
 /// byte-for-byte reproducible across runs (important for deterministic tests).
 const GENESIS_TIMESTAMP: u64 = 1_700_000_000;
+
+/// Base fee per gas for the genesis block, from which every later block's base
+/// fee is derived by the EIP-1559 rule. 1 gwei is the value Ethereum itself
+/// used at the London fork's first block.
+const INITIAL_BASE_FEE: u64 = 1_000_000_000;
 
 /// Well-known development accounts, pre-funded at genesis.
 ///
@@ -107,6 +113,8 @@ impl Chain {
             timestamp: GENESIS_TIMESTAMP,
             gas_limit: BLOCK_GAS_LIMIT,
             beneficiary: COINBASE,
+            // Seed the EIP-1559 base fee so block 1 has a parent value to adjust.
+            base_fee_per_gas: Some(INITIAL_BASE_FEE),
             ..Default::default()
         };
         self.storage.put_block(&StoredBlock {
@@ -130,12 +138,22 @@ impl Chain {
         // independent of wall-clock (also required in sandboxes without a clock).
         let timestamp = parent.header.timestamp + 1;
 
+        // EIP-1559 base fee for this block, derived from how full its parent was
+        // relative to the gas target (half the limit). Under-full parents lower
+        // the base fee, over-full parents raise it.
+        let basefee = calc_next_block_base_fee(
+            parent.header.gas_used,
+            parent.header.gas_limit,
+            parent.header.base_fee_per_gas.unwrap_or(INITIAL_BASE_FEE),
+            BaseFeeParams::ethereum(),
+        );
+
         let ctx = BlockContext {
             number,
             timestamp,
             beneficiary: COINBASE,
             gas_limit: BLOCK_GAS_LIMIT,
-            basefee: 0,
+            basefee,
         };
 
         // Execute, collecting the outcome and the state diff. Nothing is written
@@ -156,6 +174,7 @@ impl Chain {
             gas_used: exec.gas_used,
             gas_limit: BLOCK_GAS_LIMIT,
             beneficiary: COINBASE,
+            base_fee_per_gas: Some(basefee),
             transactions_root,
             receipts_root,
             ..Default::default()
@@ -211,7 +230,9 @@ impl Chain {
             timestamp: tip.header.timestamp,
             beneficiary: COINBASE,
             gas_limit: BLOCK_GAS_LIMIT,
-            basefee: 0,
+            // Evaluate calls against the tip's base fee. The call path disables
+            // the base-fee check anyway, so a caller need not price a gas fee.
+            basefee: tip.header.base_fee_per_gas.unwrap_or(INITIAL_BASE_FEE),
         })
     }
 

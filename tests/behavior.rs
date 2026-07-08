@@ -430,3 +430,122 @@ async fn rpc_edge_cases() {
 
     node.shutdown().await;
 }
+
+/// The EIP-1559 fee mechanism is real: the block base fee adjusts with demand,
+/// the priority tip is credited to the coinbase, and the base fee is burned.
+#[tokio::test]
+async fn base_fee_adjusts_and_priority_is_paid_while_base_is_burned() {
+    /// Read a block's `baseFeePerGas` as a `u128`.
+    async fn base_fee(client: &reqwest::Client, url: &str, tag: &str) -> u128 {
+        let block = rpc_call(client, url, "eth_getBlockByNumber", json!([tag, false])).await;
+        let hex = block["result"]["baseFeePerGas"]
+            .as_str()
+            .expect("block carries a baseFeePerGas");
+        u128::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = TestNode::spawn(dir.path()).await;
+    let client = reqwest::Client::new();
+    let url = node.url();
+    let dev0: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
+    let dev1: Address = DEV_ADDR_1.parse().unwrap();
+    let coinbase = "0x0000000000000000000000000000000000000000";
+
+    // Balances before any transaction.
+    let dev0_before = balance(&client, &url, &dev0.address().to_string()).await;
+    let dev1_before = balance(&client, &url, DEV_ADDR_1).await;
+    assert_eq!(
+        balance(&client, &url, coinbase).await,
+        U256::ZERO,
+        "coinbase starts empty"
+    );
+
+    // Genesis seeds the base fee at 1 gwei; every block derives its own from the
+    // parent. These blocks are far under the gas target, so the base fee falls.
+    let genesis_base_fee = base_fee(&client, &url, "0x0").await;
+    assert_eq!(
+        genesis_base_fee, 1_000_000_000,
+        "genesis base fee is 1 gwei"
+    );
+
+    // A value transfer of 1 ETH, priced as a legacy tx at 1 gwei.
+    let value = U256::from(ONE_ETH);
+    let gas_price = 1_000_000_000u128;
+    let receipt = send_and_receipt(
+        &client,
+        &url,
+        &sign_legacy(
+            &dev0,
+            CHAIN_ID,
+            0,
+            gas_price,
+            1_000_000,
+            TxKind::Call(dev1),
+            value,
+            Default::default(),
+        ),
+    )
+    .await;
+    assert_eq!(receipt["result"]["status"], "0x1");
+    // The receipt reports the effective price actually paid.
+    let effective = receipt["result"]["effectiveGasPrice"].as_str().unwrap();
+    assert_eq!(
+        u128::from_str_radix(effective.trim_start_matches("0x"), 16).unwrap(),
+        gas_price,
+        "a legacy tx pays exactly its gas price"
+    );
+
+    // The base fee dropped from genesis to block 1, and keeps dropping while the
+    // chain stays under target: mine one more block and compare.
+    let block1_base_fee = base_fee(&client, &url, "0x1").await;
+    assert!(
+        block1_base_fee < genesis_base_fee,
+        "an under-full block lowers the base fee ({block1_base_fee} !< {genesis_base_fee})"
+    );
+    send_and_receipt(
+        &client,
+        &url,
+        &sign_legacy(
+            &dev0,
+            CHAIN_ID,
+            1,
+            gas_price,
+            1_000_000,
+            TxKind::Call(dev1),
+            value,
+            Default::default(),
+        ),
+    )
+    .await;
+    let block2_base_fee = base_fee(&client, &url, "0x2").await;
+    assert!(
+        block2_base_fee < block1_base_fee,
+        "the base fee keeps falling while under target"
+    );
+
+    // Balances after two transfers of 1 ETH each.
+    let dev0_after = balance(&client, &url, &dev0.address().to_string()).await;
+    let dev1_after = balance(&client, &url, DEV_ADDR_1).await;
+    let coinbase_after = balance(&client, &url, coinbase).await;
+
+    // The recipient received exactly the transferred value (fees don't touch it).
+    assert_eq!(
+        dev1_after - dev1_before,
+        U256::from(2u64) * value,
+        "recipient receives the full transferred value"
+    );
+
+    // The sender paid the value plus gas; the gas it paid splits into a tip to
+    // the coinbase and a burned base fee. So: coinbase got a real (non-zero) tip,
+    // and the sender's gas cost strictly exceeds that tip — the difference burned.
+    let sender_gas_cost = (dev0_before - dev0_after) - U256::from(2u64) * value;
+    assert!(coinbase_after > U256::ZERO, "priority tip paid to coinbase");
+    assert!(
+        sender_gas_cost > coinbase_after,
+        "sender's gas cost ({sender_gas_cost}) exceeds the coinbase tip \
+         ({coinbase_after}) — the base fee was burned"
+    );
+
+    node.shutdown().await;
+}

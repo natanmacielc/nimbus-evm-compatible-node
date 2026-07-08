@@ -28,7 +28,7 @@ The build is executed in phases; each phase ends green (compiles, tests pass,
 | 5 | Documentation polish + final quality pass | ✅ Done |
 
 All five phases are complete. The node builds clean, passes `cargo fmt --check`
-and `cargo clippy --all-targets -- -D warnings`, and all 21 tests pass.
+and `cargo clippy --all-targets -- -D warnings`, and all 22 tests pass.
 
 Current test results are recorded in [`TEST_RESULTS.md`](./TEST_RESULTS.md).
 
@@ -154,13 +154,14 @@ Four layers, each with a single responsibility, stacked bottom-up:
 - **`evm/`** — the execution core. `db.rs` presents storage to revm through its
   `Database` trait (read-only). `executor.rs` decodes an EIP-2718 transaction,
   recovers the sender, runs it through revm under a supplied block environment,
-  then writes the resulting state diff (balances, nonces, deployed code, changed
-  slots; selfdestructed/emptied accounts removed) back to storage. It also
-  provides a commit-free `call()` used by `eth_call`.
+  then returns the resulting state diff (balances, nonces, deployed code, changed
+  slots; selfdestructed/emptied accounts removed) *without writing anything* — the
+  chain layer commits it. It also provides a commit-free `call()` for `eth_call`.
 - **`chain.rs`** — ties the layers together. Initializes genesis on first boot
-  (idempotent, so reopening preserves state) and mines: each accepted
-  transaction is executed and sealed into its own single-transaction block
-  ("automine"), with the block/tx/receipt persisted and flushed.
+  (idempotent, so reopening preserves state), derives each block's EIP-1559 base
+  fee, and mines: each accepted transaction is executed and sealed into its own
+  single-transaction block ("automine"), with the state diff, block, tx, and
+  receipt committed atomically in one `sled` transaction.
 - **`rpc/`** — the HTTP surface. A single `POST /` endpoint parses JSON-RPC 2.0
   requests, dispatches by method name, and returns spec-shaped results or errors
   (`error.rs`), with block/receipt/tx JSON built in `encode.rs`. The one
@@ -171,9 +172,10 @@ Four layers, each with a single responsibility, stacked bottom-up:
 ### Data flow: sending a transaction
 
 `eth_sendRawTransaction` → decode + recover signer → build a revm `TxEnv` →
-execute against a `StateDb` view of current storage → apply the state diff →
-assemble a block/tx/receipt → persist and `flush()` → return the tx hash. A
-later `eth_getTransactionReceipt` reads the stored receipt straight back.
+execute against a `StateDb` view of current storage → collect the state diff →
+assemble a block/tx/receipt (with real roots) → commit the diff, block, tx, and
+receipt atomically in one `sled` transaction → return the tx hash. A later
+`eth_getTransactionReceipt` reads the stored receipt straight back.
 
 ### Project layout
 
@@ -241,11 +243,14 @@ Choices made where the brief left room, kept as simple as correctness allows:
 - **Automine** — one transaction per block, executed immediately on submission
   (like anvil/hardhat's default). Satisfies "mine blocks" without a mempool or
   block-building scheduler.
-- **Zero base fee** — blocks set `baseFee = 0` so any validly-signed transaction
-  clears the fee check. Gas is still charged to the sender (balances change
-  observably); the 1559 max/priority split and access lists are collapsed to a
-  single effective gas price. Exact gas accounting is therefore simplified — the
-  tests assert receipt status and state changes, not precise gas numbers.
+- **EIP-1559 fees** — each block carries a real base fee, seeded at 1 gwei in
+  genesis and adjusted per block from how full its parent was relative to the gas
+  target (the standard 1559 rule, via alloy's `calc_next_block_base_fee`).
+  Transactions pass their max-fee and max-priority-fee to revm, which computes the
+  effective price, **burns the base fee**, and **credits the priority tip to the
+  coinbase**; legacy transactions map onto this as flat-priced. `eth_call`
+  disables the base-fee check so a caller need not price gas. Access lists are the
+  one fee-adjacent input still ignored.
 - **Cancun hardfork** — pinned explicitly rather than tracking revm's newest
   default fork, for stable and predictable execution semantics.
 - **Latest-state queries only** — no historical state tries. Block *lookups* by
@@ -297,24 +302,23 @@ restarts — all verified end-to-end over HTTP (see
 
 Given more time, in rough priority order, I would:
 
-1. **Faithful gas & fees.** Honor the EIP-1559 max/priority split and a real
-   per-block base fee instead of collapsing to one effective price at
-   `baseFee = 0`.
-2. **State root + historical state.** Add an account trie so the header's
+1. **State root + historical state.** Add an account trie so the header's
    `stateRoot` is computed for real, then persist historical roots so
    `eth_getBalance`/`eth_call`/`eth_getStorageAt` can answer for past blocks, not
    just latest.
-3. **Mempool + multi-tx blocks.** Replace automine with a mempool and a block
+2. **Mempool + multi-tx blocks.** Replace automine with a mempool and a block
    builder that bundles multiple transactions per block (the prerequisite for a
    meaningful parallel-execution benchmark).
-4. **The bonus items** — parallel execution and node distribution — starting
+3. **The bonus items** — parallel execution and node distribution — starting
    from the single-writer lock in `rpc/` as the seam to parallelize behind, and
    from the now-pure execute→diff→commit split as the seam to replicate behind.
 
-Already addressed: the per-block writes (state diff + block + tx + receipt +
-tip) now commit in a **single atomic `sled` transaction**; the header's
-**transactions and receipts roots** are computed for real; full-transaction
-objects now carry **`v`/`r`/`s`/`yParity`**; the JSON-RPC server handles
+Already addressed: blocks carry a **real EIP-1559 base fee** (adjusted per block,
+priority tip paid to the coinbase, base fee burned); the per-block writes (state
+diff + block + tx + receipt + tip) now commit in a **single atomic `sled`
+transaction**; the header's **transactions and receipts roots** are computed for
+real; full-transaction objects now carry **`v`/`r`/`s`/`yParity`**; the JSON-RPC
+server handles
 **batch** request arrays; `eth_call` returns a proper "execution reverted" error
 instead of a silent empty success; the common wallet-connect read methods
 (`eth_chainId`, `eth_blockNumber`, `eth_getTransactionByHash`,
