@@ -20,12 +20,12 @@ use alloy_consensus::proofs::{
 use alloy_consensus::{EMPTY_ROOT_HASH, Eip658Value, Header, Receipt, ReceiptEnvelope, TxEnvelope};
 use alloy_eips::eip1559::{BaseFeeParams, calc_next_block_base_fee};
 use alloy_eips::eip2718::Decodable2718;
-use alloy_primitives::{Address, B256, Bytes, U256, address};
+use alloy_primitives::{Address, B256, Bytes, Log, U256, address};
 use alloy_trie::TrieAccount;
 use revm::primitives::KECCAK_EMPTY;
 
 use crate::error::NodeError;
-use crate::evm::executor::{self, BlockContext};
+use crate::evm::executor::{self, BlockContext, Included};
 use crate::storage::Storage;
 use crate::storage::types::{AccountRecord, StateDiff, StoredBlock, StoredReceipt, StoredTx};
 
@@ -134,102 +134,156 @@ impl Chain {
         Ok(())
     }
 
-    /// Execute one raw transaction and seal it into a new block (automine).
+    /// Execute one raw transaction and seal it into its own block (automine).
     ///
     /// Returns the transaction hash on success. Execution failures (bad nonce,
     /// insufficient funds, undecodable bytes) propagate as errors and produce no
     /// block; a *revert* is not a failure here — it mines normally with a
-    /// status-0 receipt.
+    /// status-0 receipt. This is the strict path: a rejected transaction is an
+    /// error to the caller, never silently dropped.
     pub fn mine_transaction(&self, raw: Bytes) -> Result<B256, NodeError> {
         let parent = self.tip()?;
-        let number = parent.header.number + 1;
-        // Monotonic, parent-relative timestamp keeps mining deterministic and
-        // independent of wall-clock (also required in sandboxes without a clock).
-        let timestamp = parent.header.timestamp + 1;
+        let ctx = self.next_context(&parent);
 
-        // EIP-1559 base fee for this block, derived from how full its parent was
-        // relative to the gas target (half the limit). Under-full parents lower
-        // the base fee, over-full parents raise it.
+        // Execute strictly: a rejected automine transaction is an error, and
+        // nothing is written. Reverts execute and are included.
+        let (execution, diff) = executor::execute(&self.storage, &raw, &ctx, CHAIN_ID)?;
+        let sealed = self.seal(&parent, &ctx, vec![Included { raw, execution }], diff)?;
+
+        // Exactly one transaction was included (a strict single-tx block).
+        Ok(sealed.tx_hashes[0])
+    }
+
+    /// Execute a batch of pooled transactions into a single block and seal it.
+    ///
+    /// Transactions run in order, each seeing the effects of the ones before it;
+    /// any that cannot execute are dropped from the block (see
+    /// [`executor::execute_block`]). Mines even when `txs` is empty (an empty
+    /// block still advances the chain), matching `evm_mine`-style semantics.
+    pub fn seal_block(&self, txs: Vec<Bytes>) -> Result<SealedBlock, NodeError> {
+        let parent = self.tip()?;
+        let ctx = self.next_context(&parent);
+        let executor::BlockExecution { included, diff } =
+            executor::execute_block(&self.storage, txs, &ctx, CHAIN_ID);
+        self.seal(&parent, &ctx, included, diff)
+    }
+
+    /// Derive the block environment for the block that would extend `parent`.
+    ///
+    /// Height and timestamp are parent-relative (deterministic, wall-clock free);
+    /// the base fee follows the EIP-1559 rule from how full the parent was.
+    fn next_context(&self, parent: &StoredBlock) -> BlockContext {
         let basefee = calc_next_block_base_fee(
             parent.header.gas_used,
             parent.header.gas_limit,
             parent.header.base_fee_per_gas.unwrap_or(INITIAL_BASE_FEE),
             BaseFeeParams::ethereum(),
         );
-
-        let ctx = BlockContext {
-            number,
-            timestamp,
+        BlockContext {
+            number: parent.header.number + 1,
+            timestamp: parent.header.timestamp + 1,
             beneficiary: COINBASE,
             gas_limit: BLOCK_GAS_LIMIT,
             basefee,
-        };
+        }
+    }
 
-        // Execute, collecting the outcome and the state diff. Nothing is written
-        // yet: execution and persistence are separate so the commit is atomic.
-        // On error, nothing below runs, so no partial block is recorded.
-        let (exec, diff) = executor::execute(&self.storage, &raw, &ctx, CHAIN_ID)?;
+    /// Assemble the block header (with real roots) over the included transactions,
+    /// then commit the state diff, block, transactions, and receipts atomically.
+    ///
+    /// Shared by automine (one included transaction) and batch sealing (many).
+    /// The state root is computed from current storage with `diff` overlaid —
+    /// before the commit writes it — so the block and the state it commits to
+    /// still land together.
+    fn seal(
+        &self,
+        parent: &StoredBlock,
+        ctx: &BlockContext,
+        included: Vec<Included>,
+        diff: StateDiff,
+    ) -> Result<SealedBlock, NodeError> {
+        let number = ctx.number;
 
-        // Real transactions and receipts roots over this single-transaction block,
-        // computed the same way Ethereum does (a Merkle-Patricia trie of the
-        // 2718-encoded items) rather than left at the header's zero defaults.
-        let transactions_root = transactions_root(&raw)?;
-        let receipts_root = receipts_root(&exec);
-        // Real post-execution state root: current on-disk state with this block's
-        // diff overlaid. Computed before the commit (which hasn't written the diff
-        // yet), so it captures the state this block produces without breaking the
-        // atomic-commit guarantee.
+        // Roots and receipts — all independent of the (not-yet-computed) block hash.
+        let raws: Vec<Bytes> = included.iter().map(|inc| inc.raw.clone()).collect();
+        let transactions_root = transactions_root(&raws)?;
+
+        let mut receipt_envelopes = Vec::with_capacity(included.len());
+        let mut cumulative_through = Vec::with_capacity(included.len());
+        let mut cumulative_gas_used = 0u64;
+        for inc in &included {
+            cumulative_gas_used += inc.execution.gas_used;
+            cumulative_through.push(cumulative_gas_used);
+            receipt_envelopes.push(receipt_envelope(
+                inc.execution.status,
+                cumulative_gas_used,
+                inc.execution.logs.clone(),
+            ));
+        }
+        let receipts_root = calculate_receipt_root(&receipt_envelopes);
         let state_root = state_root_after(&self.storage, &diff)?;
 
         let header = Header {
             parent_hash: parent.header.hash_slow(),
             number,
-            timestamp,
-            gas_used: exec.gas_used,
+            timestamp: ctx.timestamp,
+            gas_used: cumulative_gas_used,
             gas_limit: BLOCK_GAS_LIMIT,
             beneficiary: COINBASE,
-            base_fee_per_gas: Some(basefee),
+            base_fee_per_gas: Some(ctx.basefee),
             state_root,
             transactions_root,
             receipts_root,
             ..Default::default()
         };
         let block_hash = header.hash_slow();
+        let tx_hashes: Vec<B256> = included.iter().map(|inc| inc.execution.tx_hash).collect();
+
+        // Now that the block hash is known, build the stored transactions and
+        // receipts, positioned by index with running cumulative gas.
+        let mut stored_txs = Vec::with_capacity(included.len());
+        let mut stored_receipts = Vec::with_capacity(included.len());
+        for (index, inc) in included.into_iter().enumerate() {
+            let exec = inc.execution;
+            stored_txs.push(StoredTx {
+                hash: exec.tx_hash,
+                raw: inc.raw,
+                sender: exec.sender,
+                block_number: number,
+                block_hash,
+                tx_index: index as u64,
+            });
+            stored_receipts.push(StoredReceipt {
+                tx_hash: exec.tx_hash,
+                tx_index: index as u64,
+                block_number: number,
+                block_hash,
+                from: exec.sender,
+                to: exec.to,
+                contract_address: exec.contract_address,
+                status: exec.status,
+                gas_used: exec.gas_used,
+                cumulative_gas_used: cumulative_through[index],
+                logs: exec.logs,
+            });
+        }
 
         let block = StoredBlock {
             header,
-            tx_hashes: vec![exec.tx_hash],
-        };
-        let stored_tx = StoredTx {
-            hash: exec.tx_hash,
-            raw,
-            sender: exec.sender,
-            block_number: number,
-            block_hash,
-            tx_index: 0,
-        };
-        let stored_receipt = StoredReceipt {
-            tx_hash: exec.tx_hash,
-            tx_index: 0,
-            block_number: number,
-            block_hash,
-            from: exec.sender,
-            to: exec.to,
-            contract_address: exec.contract_address,
-            status: exec.status,
-            gas_used: exec.gas_used,
-            // Single-transaction blocks, so cumulative == this tx's gas.
-            cumulative_gas_used: exec.gas_used,
-            logs: exec.logs,
+            tx_hashes: tx_hashes.clone(),
         };
 
-        // Atomic durability point: the state diff, block, transaction, and receipt
-        // all land in one sled transaction, then flush. A crash mid-mine leaves
-        // either the whole block or none of it — never state without its block.
+        // Atomic durability point: the state diff, block, and all its transactions
+        // and receipts land in one sled transaction, then flush. A crash mid-mine
+        // leaves either the whole block or none of it.
         self.storage
-            .commit_block(&diff, &block, &stored_tx, &stored_receipt)?;
+            .commit_block(&diff, &block, &stored_txs, &stored_receipts)?;
 
-        Ok(exec.tx_hash)
+        Ok(SealedBlock {
+            number,
+            hash: block_hash,
+            tx_hashes,
+        })
     }
 
     /// Build the block environment for a read-only `eth_call`, evaluated on top
@@ -264,30 +318,41 @@ impl Chain {
     }
 }
 
-/// Compute the transactions root for a block holding this single raw transaction.
+/// A block that was executed, assembled, and committed.
+#[derive(Debug, Clone)]
+pub struct SealedBlock {
+    /// Height of the sealed block.
+    pub number: u64,
+    /// Its block hash.
+    pub hash: B256,
+    /// Hashes of the transactions it included, in order.
+    pub tx_hashes: Vec<B256>,
+}
+
+/// Compute the transactions root over a block's ordered raw transactions.
 ///
 /// Re-decodes the canonical 2718 bytes — cheap, since the expensive signature
 /// recovery already happened during execution — so alloy can hash them into the
 /// same Merkle-Patricia root Ethereum uses.
-fn transactions_root(raw: &Bytes) -> Result<B256, NodeError> {
-    let envelope = TxEnvelope::decode_2718(&mut raw.as_ref()).map_err(|e| {
-        NodeError::Inconsistent(format!("just-executed tx failed to re-decode: {e}"))
-    })?;
-    Ok(calculate_transaction_root(std::slice::from_ref(&envelope)))
+fn transactions_root(raws: &[Bytes]) -> Result<B256, NodeError> {
+    let mut envelopes = Vec::with_capacity(raws.len());
+    for raw in raws {
+        envelopes.push(TxEnvelope::decode_2718(&mut raw.as_ref()).map_err(|e| {
+            NodeError::Inconsistent(format!("just-executed tx failed to re-decode: {e}"))
+        })?);
+    }
+    Ok(calculate_transaction_root(&envelopes))
 }
 
-/// Compute the receipts root for a block holding this single execution.
-///
-/// Builds the canonical receipt (status, cumulative gas, logs, and the derived
-/// bloom) and hashes it the way Ethereum roots receipts.
-fn receipts_root(exec: &executor::Execution) -> B256 {
+/// Build the canonical (legacy-typed) receipt envelope for one execution, given
+/// the block-cumulative gas used through it, for the receipts-root computation.
+fn receipt_envelope(status: bool, cumulative_gas_used: u64, logs: Vec<Log>) -> ReceiptEnvelope {
     let receipt = Receipt {
-        status: Eip658Value::Eip658(exec.status),
-        cumulative_gas_used: exec.gas_used,
-        logs: exec.logs.clone(),
+        status: Eip658Value::Eip658(status),
+        cumulative_gas_used,
+        logs,
     };
-    let envelope = ReceiptEnvelope::Legacy(receipt.with_bloom());
-    calculate_receipt_root(std::slice::from_ref(&envelope))
+    ReceiptEnvelope::Legacy(receipt.with_bloom())
 }
 
 /// Compute the Ethereum state root over the current on-disk state with `diff`

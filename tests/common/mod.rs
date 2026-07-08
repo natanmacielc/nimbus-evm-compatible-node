@@ -16,7 +16,7 @@ use alloy_primitives::{Bytes, TxKind, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use nimbus::chain::{CHAIN_ID, Chain};
-use nimbus::rpc;
+use nimbus::rpc::{self, MiningMode};
 use nimbus::storage::Storage;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -66,15 +66,21 @@ pub struct TestNode {
 }
 
 impl TestNode {
-    /// Boot a node against `data_dir` on an ephemeral port and return once it is
-    /// listening.
+    /// Boot a node against `data_dir` on an ephemeral port (automine) and return
+    /// once it is listening.
     pub async fn spawn(data_dir: &Path) -> Self {
+        Self::spawn_with_mode(data_dir, MiningMode::Auto).await
+    }
+
+    /// Boot a node with an explicit mining mode (e.g. [`MiningMode::Manual`] to
+    /// exercise mempool batching and `evm_mine`).
+    pub async fn spawn_with_mode(data_dir: &Path, mining_mode: MiningMode) -> Self {
         let storage = Arc::new(Storage::open(data_dir).expect("open storage"));
         let chain = Arc::new(Chain::open(storage).expect("open chain"));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
-        let app = rpc::router(rpc::AppState::new(chain));
+        let app = rpc::router(rpc::AppState::with_mode(chain, mining_mode));
 
         let (tx, rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {

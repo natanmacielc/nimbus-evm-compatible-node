@@ -29,15 +29,15 @@ use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes, Log, TxKind, U256, keccak256};
 use revm::context::result::{ExecutionResult, ResultAndState};
 use revm::context::{BlockEnv, TxEnv};
-use revm::primitives::KECCAK_EMPTY;
 use revm::primitives::hardfork::SpecId;
 use revm::state::EvmState;
 use revm::{Context, ExecuteEvm, MainBuilder, MainContext};
 
 use crate::error::ExecutionError;
 use crate::evm::db::StateDb;
+use crate::evm::overlay::{BlockOverlay, OverlayDb};
 use crate::storage::Storage;
-use crate::storage::types::{AccountRecord, StateDiff};
+use crate::storage::types::StateDiff;
 
 /// The block-level environment a transaction executes under.
 ///
@@ -82,18 +82,110 @@ pub struct Execution {
     pub logs: Vec<Log>,
 }
 
+/// A transaction that was executed and included in a block.
+///
+/// Pairs the raw bytes (needed to persist the transaction and hash the block's
+/// transactions root) with its [`Execution`] outcome.
+#[derive(Debug, Clone)]
+pub struct Included {
+    /// The raw EIP-2718 transaction, exactly as submitted.
+    pub raw: Bytes,
+    /// Its execution outcome.
+    pub execution: Execution,
+}
+
+/// The result of executing a whole block's worth of transactions.
+pub struct BlockExecution {
+    /// Transactions that executed and made it into the block, in order.
+    pub included: Vec<Included>,
+    /// The merged state diff of every included transaction, ready to commit.
+    pub diff: StateDiff,
+}
+
+/// Cheaply validate a submitted transaction and return its hash.
+///
+/// Checks only that the bytes decode as an EIP-2718 envelope and that the
+/// signature recovers to a sender — enough to reject garbage at submission time.
+/// Full validity (nonce, balance, gas) is only knowable at execution, so a pooled
+/// transaction may still be dropped when the block is sealed.
+pub fn validate(raw: &Bytes) -> Result<B256, ExecutionError> {
+    let envelope = TxEnvelope::decode_2718(&mut raw.as_ref())
+        .map_err(|e| ExecutionError::Decode(e.to_string()))?;
+    envelope
+        .recover_signer()
+        .map_err(|e| ExecutionError::Recovery(e.to_string()))?;
+    Ok(keccak256(raw))
+}
+
 /// Execute one raw transaction against current storage, returning its outcome
 /// and the state changes it produced (without writing them).
 ///
 /// On `Ok`, the returned [`Execution`] describes the outcome and the [`StateDiff`]
 /// holds every mutation to persist; the caller commits both atomically. On
-/// `Err`, the transaction was rejected before producing any effects.
+/// `Err`, the transaction was rejected before producing any effects. This is the
+/// strict single-transaction path used by automine.
 pub fn execute(
     storage: &Storage,
     raw: &Bytes,
     ctx: &BlockContext,
     chain_id: u64,
 ) -> Result<(Execution, StateDiff), ExecutionError> {
+    let mut overlay = BlockOverlay::new();
+    let (execution, state) = execute_over(storage, &overlay, raw, ctx, chain_id)?;
+    overlay.merge(state);
+    Ok((execution, overlay.into_diff()))
+}
+
+/// Execute a batch of transactions into a single block.
+///
+/// Each transaction runs against the effects of the ones before it (via a shared
+/// [`BlockOverlay`]), so a later transaction sees earlier ones. A transaction
+/// that is *rejected* (bad nonce, insufficient funds, undecodable) is dropped
+/// from the block and logged, rather than failing the whole block — a block
+/// includes only the transactions that could execute. A transaction that
+/// *reverts* still executes and is included, with a status-0 receipt.
+///
+/// Returns the included transactions (in order) and their merged state diff.
+pub fn execute_block(
+    storage: &Storage,
+    txs: Vec<Bytes>,
+    ctx: &BlockContext,
+    chain_id: u64,
+) -> BlockExecution {
+    let mut overlay = BlockOverlay::new();
+    let mut included = Vec::new();
+
+    for raw in txs {
+        match execute_over(storage, &overlay, &raw, ctx, chain_id) {
+            Ok((execution, state)) => {
+                overlay.merge(state);
+                included.push(Included { raw, execution });
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "dropping invalid transaction from block");
+            }
+        }
+    }
+
+    BlockExecution {
+        included,
+        diff: overlay.into_diff(),
+    }
+}
+
+/// Execute one transaction against storage-with-`overlay`, returning its outcome
+/// and revm's raw post-state (for the caller to merge into the overlay).
+///
+/// The shared core of both [`execute`] and [`execute_block`]: with an empty
+/// overlay it reads pure storage; with an accumulating overlay it reads the
+/// in-progress block's state.
+fn execute_over(
+    storage: &Storage,
+    overlay: &BlockOverlay,
+    raw: &Bytes,
+    ctx: &BlockContext,
+    chain_id: u64,
+) -> Result<(Execution, EvmState), ExecutionError> {
     // 1. Decode and authenticate the transaction.
     let envelope = TxEnvelope::decode_2718(&mut raw.as_ref())
         .map_err(|e| ExecutionError::Decode(e.to_string()))?;
@@ -103,12 +195,10 @@ pub fn execute(
     // The raw bytes are the canonical 2718 encoding, so their keccak is the hash.
     let tx_hash = keccak256(raw);
 
-    // 2. Translate into revm's transaction and block environments.
+    // 2. Translate into revm's transaction and block environments, and run it.
     let tx_env = build_tx_env(&envelope, sender);
-    let block_env = build_block_env(ctx);
-
     let mut evm = Context::mainnet()
-        .with_db(StateDb::new(storage))
+        .with_db(OverlayDb::new(storage, overlay))
         .modify_cfg_chained(|cfg| {
             cfg.chain_id = chain_id;
             // Pin a stable, well-understood post-merge hardfork rather than the
@@ -116,15 +206,11 @@ pub fn execute(
             cfg.spec = SpecId::CANCUN;
         })
         .build_mainnet();
-    evm.set_block(block_env);
+    evm.set_block(build_block_env(ctx));
 
     let ResultAndState { result, state } = evm
         .transact(tx_env)
         .map_err(|e| ExecutionError::Evm(e.to_string()))?;
-
-    // 3. Collect the state diff for the caller to commit atomically with the
-    //    block. We do not write here.
-    let diff = build_diff(state);
 
     let to = match envelope.kind() {
         TxKind::Call(addr) => Some(addr),
@@ -141,7 +227,7 @@ pub fn execute(
         logs: result.logs().to_vec(),
         // `result` is consumed by the accessors above in field order; logs last.
     };
-    Ok((execution, diff))
+    Ok((execution, state))
 }
 
 /// Simulate a call without persisting anything, returning the raw output.
@@ -218,62 +304,4 @@ fn build_block_env(ctx: &BlockContext) -> BlockEnv {
         prevrandao: Some(B256::ZERO),
         ..Default::default()
     }
-}
-
-/// Translate revm's post-execution state into a [`StateDiff`].
-///
-/// revm returns every account it *touched*; we distil that into our record types
-/// and slot changes without touching the disk. Selfdestructed and (EIP-161)
-/// emptied accounts are marked for erasure along with their storage; everyone
-/// else contributes an upsert plus only their *changed* slots. The caller
-/// commits the whole diff in one atomic transaction.
-fn build_diff(state: EvmState) -> StateDiff {
-    let mut diff = StateDiff::default();
-
-    for (address, account) in state {
-        // Untouched accounts were only read, never modified — nothing to record.
-        if !account.is_touched() {
-            continue;
-        }
-
-        // Selfdestructed or emptied (EIP-161 state clearing) accounts are erased
-        // entirely, including any storage they held.
-        if account.is_selfdestructed() || account.is_empty() {
-            diff.account_deletes.push(address);
-            diff.storage_wipes.push(address);
-            continue;
-        }
-
-        let info = &account.info;
-
-        // Record newly deployed bytecode (content-addressed by its hash).
-        if info.code_hash != KECCAK_EMPTY
-            && let Some(code) = &info.code
-        {
-            diff.code_upserts
-                .push((info.code_hash, code.original_bytes()));
-        }
-
-        diff.account_upserts.push((
-            address,
-            AccountRecord {
-                balance: info.balance,
-                nonce: info.nonce,
-                code_hash: info.code_hash,
-            },
-        ));
-
-        // Only slots that actually changed are recorded; a slot cleared to zero
-        // is deleted so it reads back as the implicit zero rather than stored zero.
-        for (slot, value) in account.changed_storage_slots() {
-            if value.present_value.is_zero() {
-                diff.slot_deletes.push((address, *slot));
-            } else {
-                diff.slot_upserts
-                    .push((address, *slot, value.present_value));
-            }
-        }
-    }
-
-    diff
 }

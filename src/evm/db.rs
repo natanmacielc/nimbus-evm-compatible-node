@@ -41,66 +41,87 @@ impl<'a> StateDb<'a> {
 impl Database for StateDb<'_> {
     type Error = StorageError;
 
-    /// Load an account's balance, nonce, and code.
-    ///
-    /// Returns `None` for addresses the node has never seen, which revm treats
-    /// as non-existent accounts. Bytecode is loaded eagerly here (rather than
-    /// deferring to [`Database::code_by_hash`]) so revm always has the code in
-    /// hand for `CALL`/`EXTCODE*` without a second lookup.
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        match self.storage.get_account(&address)? {
-            Some(record) => {
-                let code = if record.code_hash != KECCAK_EMPTY {
-                    self.storage
-                        .get_code(&record.code_hash)?
-                        .map(Bytecode::new_raw)
-                } else {
-                    None
-                };
-                Ok(Some(AccountInfo {
-                    balance: record.balance,
-                    nonce: record.nonce,
-                    code_hash: record.code_hash,
-                    code,
-                    ..Default::default()
-                }))
-            }
-            None => Ok(None),
-        }
+        read_basic(self.storage, address)
     }
 
-    /// Load contract bytecode by its keccak hash.
-    ///
-    /// Missing code maps to empty bytecode rather than an error: an account may
-    /// legitimately reference `KECCAK_EMPTY`, and revm expects a `Bytecode`
-    /// back, never a lookup failure, for a hash it derived from valid state.
     fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        match self.storage.get_code(&code_hash)? {
-            Some(bytes) => Ok(Bytecode::new_raw(bytes)),
-            None => Ok(Bytecode::default()),
-        }
+        read_code(self.storage, code_hash)
     }
 
-    /// Read a contract storage slot, defaulting to zero.
-    ///
-    /// Ethereum storage is implicitly zero-initialized, so an absent slot is
-    /// `U256::ZERO`, not an error.
     fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        Ok(self
-            .storage
-            .get_slot(&address, &index)?
-            .unwrap_or(U256::ZERO))
+        read_slot(self.storage, address, index)
     }
 
-    /// Resolve a historical block hash (used by the `BLOCKHASH` opcode).
-    ///
-    /// Unknown heights return the zero hash, matching how the EVM treats
-    /// out-of-range `BLOCKHASH` queries.
     fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        Ok(self
-            .storage
-            .get_block_by_number(number)?
-            .map(|block| block.header.hash_slow())
-            .unwrap_or(B256::ZERO))
+        read_block_hash(self.storage, number)
     }
+}
+
+// The following are the raw storage-backed reads behind [`Database`]. They are
+// shared by [`StateDb`] and by the multi-transaction [`crate::evm::overlay`],
+// which layers an in-memory overlay on top of these same reads.
+
+/// Load an account's balance, nonce, and code from storage.
+///
+/// Returns `None` for addresses the node has never seen, which revm treats as
+/// non-existent accounts. Bytecode is loaded eagerly (rather than deferring to
+/// [`Database::code_by_hash`]) so revm always has the code in hand for
+/// `CALL`/`EXTCODE*` without a second lookup.
+pub(crate) fn read_basic(
+    storage: &Storage,
+    address: Address,
+) -> Result<Option<AccountInfo>, StorageError> {
+    match storage.get_account(&address)? {
+        Some(record) => {
+            let code = if record.code_hash != KECCAK_EMPTY {
+                storage.get_code(&record.code_hash)?.map(Bytecode::new_raw)
+            } else {
+                None
+            };
+            Ok(Some(AccountInfo {
+                balance: record.balance,
+                nonce: record.nonce,
+                code_hash: record.code_hash,
+                code,
+                ..Default::default()
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Load contract bytecode by its keccak hash.
+///
+/// Missing code maps to empty bytecode rather than an error: an account may
+/// legitimately reference `KECCAK_EMPTY`, and revm expects a `Bytecode` back,
+/// never a lookup failure, for a hash it derived from valid state.
+pub(crate) fn read_code(storage: &Storage, code_hash: B256) -> Result<Bytecode, StorageError> {
+    match storage.get_code(&code_hash)? {
+        Some(bytes) => Ok(Bytecode::new_raw(bytes)),
+        None => Ok(Bytecode::default()),
+    }
+}
+
+/// Read a contract storage slot from storage, defaulting to zero.
+///
+/// Ethereum storage is implicitly zero-initialized, so an absent slot is
+/// `U256::ZERO`, not an error.
+pub(crate) fn read_slot(
+    storage: &Storage,
+    address: Address,
+    index: U256,
+) -> Result<U256, StorageError> {
+    Ok(storage.get_slot(&address, &index)?.unwrap_or(U256::ZERO))
+}
+
+/// Resolve a historical block hash (used by the `BLOCKHASH` opcode).
+///
+/// Unknown heights return the zero hash, matching how the EVM treats
+/// out-of-range `BLOCKHASH` queries.
+pub(crate) fn read_block_hash(storage: &Storage, number: u64) -> Result<B256, StorageError> {
+    Ok(storage
+        .get_block_by_number(number)?
+        .map(|block| block.header.hash_slow())
+        .unwrap_or(B256::ZERO))
 }

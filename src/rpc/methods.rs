@@ -18,23 +18,50 @@ use serde_json::{Value, json};
 
 use crate::chain::CHAIN_ID;
 use crate::evm::executor;
-use crate::rpc::AppState;
 use crate::rpc::encode::{
     block_to_json, data_u256, quantity, quantity_u256, receipt_to_json, tx_to_json,
 };
 use crate::rpc::error::RpcError;
+use crate::rpc::{AppState, MiningMode};
 
-/// `eth_sendRawTransaction`: decode, execute, automine, return the tx hash.
+/// `eth_sendRawTransaction`: submit a signed transaction and return its hash.
 ///
-/// Takes the single write lock so concurrent submissions can't race to mine the
-/// same block height. A transaction that *reverts* still mines successfully and
-/// returns its hash; only pre-execution rejection is an error.
+/// In [`MiningMode::Auto`] the transaction is executed and sealed into its own
+/// block immediately (under the write lock, so submissions can't race to mine the
+/// same height); a revert still mines and returns a hash, only pre-execution
+/// rejection is an error. In [`MiningMode::Manual`] the transaction is validated
+/// and placed in the mempool to be sealed by a later `evm_mine`.
 pub async fn send_raw_transaction(state: &AppState, params: &Value) -> Result<Value, RpcError> {
     let raw = parse_bytes(params, 0)?;
 
+    match state.mining_mode {
+        MiningMode::Auto => {
+            let _guard = state.write_lock.lock().await;
+            let tx_hash = state.chain.mine_transaction(raw)?;
+            Ok(json!(tx_hash))
+        }
+        MiningMode::Manual => {
+            // Validate now so obvious garbage is rejected at submission; full
+            // validity is checked when the block is sealed.
+            let tx_hash = executor::validate(&raw)?;
+            state.mempool.lock().await.push(raw);
+            Ok(json!(tx_hash))
+        }
+    }
+}
+
+/// `evm_mine`: seal the pooled transactions into a single new block.
+///
+/// Drains the mempool and mines all of it into one block (empty if nothing is
+/// pooled — an empty block still advances the chain), returning the new block
+/// number. Serialized behind the write lock like any other mining path. Under
+/// [`MiningMode::Auto`] the mempool is always empty, so this simply mines an
+/// empty block.
+pub async fn mine(state: &AppState, _params: &Value) -> Result<Value, RpcError> {
     let _guard = state.write_lock.lock().await;
-    let tx_hash = state.chain.mine_transaction(raw)?;
-    Ok(json!(tx_hash))
+    let pending = std::mem::take(&mut *state.mempool.lock().await);
+    let sealed = state.chain.seal_block(pending)?;
+    Ok(quantity(sealed.number))
 }
 
 /// `eth_getBlockByNumber`: resolve the block tag/number and encode the block.

@@ -5,9 +5,14 @@
 //! envelope is parsed by hand (rather than via a framework) so malformed input
 //! maps precisely to the reserved `-32700`/`-32600` codes.
 //!
-//! Concurrency: reads hit shared storage directly; the one mutating method
-//! (`eth_sendRawTransaction`) serializes behind a single async write lock so
-//! two submissions can't mine conflicting blocks at the same height.
+//! Concurrency: reads hit shared storage directly; the mutating paths (mining,
+//! whether via automine on `eth_sendRawTransaction` or an explicit `evm_mine`)
+//! serialize behind a single async write lock so two blocks can't be produced at
+//! the same height.
+//!
+//! Mining mode ([`MiningMode`]): in `Auto` each submitted transaction is sealed
+//! into its own block immediately; in `Manual` submissions pool in a mempool and
+//! `evm_mine` seals them together into one multi-transaction block.
 //!
 //! Batch requests (a top-level JSON array of request objects) are supported: each
 //! element is dispatched in turn and the responses are returned as an array, per
@@ -19,6 +24,7 @@ pub mod methods;
 
 use std::sync::Arc;
 
+use alloy_primitives::Bytes;
 use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::routing::post;
@@ -31,24 +37,47 @@ use tokio::sync::Mutex;
 use crate::chain::Chain;
 use error::RpcError;
 
+/// How submitted transactions become blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MiningMode {
+    /// Each submission is executed and sealed into its own block immediately
+    /// (anvil/hardhat's default). One transaction per block.
+    Auto,
+    /// Submissions accumulate in the mempool and are sealed together into one
+    /// block on an explicit `evm_mine` call. Enables multi-transaction blocks.
+    Manual,
+}
+
 /// Shared state handed to every request handler.
 ///
-/// Cloned per request by axum (both fields are `Arc`s, so cloning is cheap and
-/// all clones observe the same chain and share the same write lock).
+/// Cloned per request by axum (every field is an `Arc` or `Copy`, so cloning is
+/// cheap and all clones observe the same chain, mempool, and write lock).
 #[derive(Clone)]
 pub struct AppState {
     /// The node's chain state machine.
     pub chain: Arc<Chain>,
     /// Serializes the mutating path (mining) to a single writer at a time.
     pub write_lock: Arc<Mutex<()>>,
+    /// Pending transactions awaiting a block, in submission order. Only used in
+    /// [`MiningMode::Manual`]; empty at all times under [`MiningMode::Auto`].
+    pub mempool: Arc<Mutex<Vec<Bytes>>>,
+    /// Whether submissions mine immediately or pool for an explicit `evm_mine`.
+    pub mining_mode: MiningMode,
 }
 
 impl AppState {
-    /// Wrap a chain in fresh RPC state.
+    /// Wrap a chain in fresh RPC state that mines each transaction immediately.
     pub fn new(chain: Arc<Chain>) -> Self {
+        Self::with_mode(chain, MiningMode::Auto)
+    }
+
+    /// Wrap a chain in fresh RPC state with the given mining mode.
+    pub fn with_mode(chain: Arc<Chain>, mining_mode: MiningMode) -> Self {
         Self {
             chain,
             write_lock: Arc::new(Mutex::new(())),
+            mempool: Arc::new(Mutex::new(Vec::new())),
+            mining_mode,
         }
     }
 }
@@ -78,8 +107,12 @@ pub fn router(state: AppState) -> Router {
 ///
 /// Taking a pre-bound [`TcpListener`] lets callers (and tests) choose the port
 /// — including an ephemeral `:0` — and know the address before serving starts.
-pub async fn serve(chain: Arc<Chain>, listener: TcpListener) -> std::io::Result<()> {
-    axum::serve(listener, router(AppState::new(chain))).await
+pub async fn serve(
+    chain: Arc<Chain>,
+    listener: TcpListener,
+    mining_mode: MiningMode,
+) -> std::io::Result<()> {
+    axum::serve(listener, router(AppState::with_mode(chain, mining_mode))).await
 }
 
 /// Axum entry point: parse the body, dispatch a single request or a batch, and
@@ -169,6 +202,7 @@ async fn dispatch(state: &AppState, method: &str, params: &Value) -> Result<Valu
         "eth_getTransactionCount" => methods::get_transaction_count(state, params).await,
         "eth_getCode" => methods::get_code(state, params).await,
         "eth_getStorageAt" => methods::get_storage_at(state, params).await,
+        "evm_mine" => methods::mine(state, params).await,
         other => Err(RpcError::method_not_found(other)),
     }
 }

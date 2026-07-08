@@ -28,7 +28,7 @@ The build is executed in phases; each phase ends green (compiles, tests pass,
 | 5 | Documentation polish + final quality pass | ✅ Done |
 
 All five phases are complete. The node builds clean, passes `cargo fmt --check`
-and `cargo clippy --all-targets -- -D warnings`, and all 23 tests pass.
+and `cargo clippy --all-targets -- -D warnings`, and all 25 tests pass.
 
 Current test results are recorded in [`TEST_RESULTS.md`](./TEST_RESULTS.md).
 
@@ -57,6 +57,7 @@ Configuration is via two optional environment variables:
 |----------|---------|---------|
 | `NIMBUS_DATA_DIR` | `./data` | Storage directory (delete it to reset the chain) |
 | `NIMBUS_ADDR` | `127.0.0.1:8545` | HTTP listen address |
+| `NIMBUS_MINING` | `auto` | `auto` (one block per transaction) or `manual` (pool transactions until an `evm_mine` call seals them into one block) |
 
 On first boot the node writes a genesis block and pre-funds three well-known
 development accounts (the canonical anvil/hardhat keys — public by design, for
@@ -126,8 +127,8 @@ Four layers, each with a single responsibility, stacked bottom-up:
             └───────────────────────┬───────────────────────┘
                                     │
             ┌───────────────────────▼───────────────────────┐
-            │  chain.rs  genesis init, automine (1 tx/block),│
-            │            block/tx/receipt assembly            │
+            │  chain.rs  genesis, base fee, block sealing    │
+            │            (1 or many txs), roots + assembly    │
             └───────────────────────┬───────────────────────┘
                                     │
             ┌───────────────────────▼───────────────────────┐
@@ -153,19 +154,21 @@ Four layers, each with a single responsibility, stacked bottom-up:
   module alone.
 - **`evm/`** — the execution core. `db.rs` presents storage to revm through its
   `Database` trait (read-only). `executor.rs` decodes an EIP-2718 transaction,
-  recovers the sender, runs it through revm under a supplied block environment,
-  then returns the resulting state diff (balances, nonces, deployed code, changed
-  slots; selfdestructed/emptied accounts removed) *without writing anything* — the
-  chain layer commits it. It also provides a commit-free `call()` for `eth_call`.
+  recovers the sender, runs it through revm, and returns the resulting state diff
+  *without writing anything* — the chain layer commits it. `overlay.rs` stacks an
+  in-memory overlay on those same reads so a block of several transactions can
+  execute in order, each seeing the previous ones, before the merged diff is
+  committed. It also provides a commit-free `call()` for `eth_call`.
 - **`chain.rs`** — ties the layers together. Initializes genesis on first boot
   (idempotent, so reopening preserves state), derives each block's EIP-1559 base
-  fee, and mines: each accepted transaction is executed and sealed into its own
-  single-transaction block ("automine"), with the state diff, block, tx, and
-  receipt committed atomically in one `sled` transaction.
+  fee, and seals blocks: it executes one transaction (automine) or a pooled batch
+  (manual mode) into a single block, computes the real roots, and commits the
+  state diff, block, transactions, and receipts atomically in one `sled`
+  transaction.
 - **`rpc/`** — the HTTP surface. A single `POST /` endpoint parses JSON-RPC 2.0
-  requests, dispatches by method name, and returns spec-shaped results or errors
-  (`error.rs`), with block/receipt/tx JSON built in `encode.rs`. The one
-  mutating method is serialized behind a write lock.
+  requests (single or batch), dispatches by method name, and returns spec-shaped
+  results or errors (`error.rs`), with block/receipt/tx JSON built in `encode.rs`.
+  The mutating paths (automine and `evm_mine`) are serialized behind a write lock.
 - **`error.rs`** — `thiserror` error types split by layer (`StorageError`,
   `ExecutionError`, `NodeError`).
 
@@ -184,23 +187,25 @@ src/
   main.rs            entry point: open storage, init chain, serve HTTP
   lib.rs             module wiring
   error.rs           StorageError / ExecutionError / NodeError
-  chain.rs           genesis, automine, block/tx/receipt assembly
+  chain.rs           genesis, base fee, block sealing (1..N txs), roots
   storage/
-    mod.rs           sled trees + typed get/put/delete + flush
-    types.rs         AccountRecord, StoredBlock, StoredTx, StoredReceipt
+    mod.rs           sled trees + typed get/put/delete + atomic commit_block
+    types.rs         AccountRecord, StateDiff, StoredBlock/Tx/Receipt
   evm/
-    db.rs            revm Database adapter over storage
-    executor.rs      tx decode → execute → apply state diff; eth_call path
+    db.rs            revm Database adapter over storage (shared reads)
+    overlay.rs       in-memory overlay for multi-tx blocks → StateDiff
+    executor.rs      tx decode → execute (single + block); eth_call path
   rpc/
-    mod.rs           axum server, JSON-RPC envelope, dispatch, request logging
-    methods.rs       the eth_* handlers + param parsing
+    mod.rs           axum server, JSON-RPC envelope, dispatch, mining mode
+    methods.rs       the eth_* + evm_mine handlers + param parsing
     encode.rs        spec-shaped JSON for blocks/txs/receipts/logs
     error.rs         JSON-RPC error codes + mappings
 tests/
   common/mod.rs      shared harness: sign txs, spawn node, rpc_call
-  rpc.rs             JSON-RPC round-trip, revert handling, read methods
+  rpc.rs             JSON-RPC round-trip, revert handling, roots, read methods
   integration.rs     full lifecycle + restart persistence
-  behavior.rs        failure paths, value transfer, logs, concurrency
+  behavior.rs        failure paths, value transfer, logs, fees, concurrency
+  mempool.rs         manual mining: multi-tx blocks via mempool + evm_mine
 Dockerfile           multi-stage build → slim runtime image
 ```
 
@@ -222,7 +227,9 @@ All six required methods, following the Ethereum JSON-RPC specification:
 Beyond the six required methods, a handful of common read methods that standard
 clients (wallets, `ethers`/`web3`) expect on connect are also implemented:
 `eth_chainId`, `net_version`, `eth_blockNumber`, `eth_getTransactionByHash`,
-`eth_getTransactionCount`, `eth_getCode`, and `eth_getStorageAt`.
+`eth_getTransactionCount`, `eth_getCode`, and `eth_getStorageAt`. `evm_mine`
+(anvil convention) seals the pooled transactions into a block in manual mining
+mode.
 
 Standard JSON-RPC error codes are returned: `-32700` parse error, `-32600`
 invalid request, `-32601` method not found, `-32602` invalid params, `-32603`
@@ -240,9 +247,15 @@ Choices made where the brief left room, kept as simple as correctness allows:
 
 - **Single crate, four modules** — right-sized for a one-night assessment; no
   workspace ceremony.
-- **Automine** — one transaction per block, executed immediately on submission
-  (like anvil/hardhat's default). Satisfies "mine blocks" without a mempool or
-  block-building scheduler.
+- **Two mining modes** — `auto` (default) seals each submitted transaction into
+  its own block immediately, like anvil/hardhat; `manual` pools submissions in a
+  mempool and seals them together into one **multi-transaction block** on an
+  explicit `evm_mine` call. Within a multi-tx block, transactions execute in
+  order against a shared in-memory overlay (`evm/overlay.rs`), so a later
+  transaction sees the effects of earlier ones, and the whole block — state diff,
+  block, all its transactions and receipts — still commits in one atomic `sled`
+  transaction. Multi-tx blocks are the substrate the parallel-execution bonus
+  builds on.
 - **EIP-1559 fees** — each block carries a real base fee, seeded at 1 gwei in
   genesis and adjusted per block from how full its parent was relative to the gas
   target (the standard 1559 rule, via alloy's `calc_next_block_base_fee`).
@@ -309,21 +322,21 @@ Given more time, in rough priority order, I would:
 1. **Historical state.** The current-state root is already real; persist the
    trie nodes (content-addressed) so `eth_getBalance`/`eth_call`/`eth_getStorageAt`
    can answer against a past block's root, not just latest.
-2. **Mempool + multi-tx blocks.** Replace automine with a mempool and a block
-   builder that bundles multiple transactions per block (the prerequisite for a
-   meaningful parallel-execution benchmark).
-3. **The bonus items** — parallel execution and node distribution — starting
-   from the single-writer lock in `rpc/` as the seam to parallelize behind, and
-   from the now-pure execute→diff→commit split as the seam to replicate behind.
+2. **The bonus items** — parallel execution and node distribution — starting from
+   the multi-transaction block builder (`chain::seal_block` over the execute →
+   overlay → diff → atomic-commit pipeline) as the batch to parallelize, and from
+   that same pure diff as the unit to replicate to peers.
 
-Already addressed: the header's **state, transactions, and receipts roots** are
-all computed for real (the state root is a secure account trie, each account
-carrying its own storage-trie root); blocks carry a **real EIP-1559 base fee**
-(adjusted per block, priority tip paid to the coinbase, base fee burned); the
-per-block writes (state diff + block + tx + receipt + tip) now commit in a
-**single atomic `sled` transaction**; full-transaction objects now carry
-**`v`/`r`/`s`/`yParity`**; the JSON-RPC server handles
-**batch** request arrays; `eth_call` returns a proper "execution reverted" error
+Already addressed: transactions now flow through a **mempool** and can be sealed
+into **multi-transaction blocks** (`manual` mining mode + `evm_mine`), executing
+in order against a shared overlay and committing atomically; the header's
+**state, transactions, and receipts roots** are all computed for real (the state
+root is a secure account trie, each account carrying its own storage-trie root);
+blocks carry a **real EIP-1559 base fee** (adjusted per block, priority tip paid
+to the coinbase, base fee burned); the per-block writes (state diff + block + txs
++ receipts + tip) commit in a **single atomic `sled` transaction**;
+full-transaction objects now carry **`v`/`r`/`s`/`yParity`**; the JSON-RPC server
+handles **batch** request arrays; `eth_call` returns a proper "execution reverted" error
 instead of a silent empty success; the common wallet-connect read methods
 (`eth_chainId`, `eth_blockNumber`, `eth_getTransactionByHash`,
 `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`, `net_version`) are

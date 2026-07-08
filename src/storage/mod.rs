@@ -273,9 +273,10 @@ impl Storage {
 
     // ------------------------------------------------------------ atomic commit
 
-    /// Atomically commit one mined block: its state diff, the block, the block's
-    /// transaction and receipt, and the advanced chain-tip pointer — all inside a
-    /// single sled transaction, then flush to disk.
+    /// Atomically commit one mined block: its state diff, the block, all of the
+    /// block's transactions and receipts, and the advanced chain-tip pointer — all
+    /// inside a single sled transaction, then flush to disk. `txs` and `receipts`
+    /// carry one entry per included transaction (empty for an empty block).
     ///
     /// Either every write lands or none do. This is what upgrades the durability
     /// guarantee from "each write flushed in turn" to "a crash mid-mine can never
@@ -286,8 +287,8 @@ impl Storage {
         &self,
         diff: &StateDiff,
         block: &StoredBlock,
-        tx: &StoredTx,
-        receipt: &StoredReceipt,
+        txs: &[StoredTx],
+        receipts: &[StoredReceipt],
     ) -> Result<(), StorageError> {
         use sled::Transactional;
         use sled::transaction::TransactionError;
@@ -314,8 +315,14 @@ impl Storage {
         let block_number_be = block.header.number.to_be_bytes();
         let block_hash = block.header.hash_slow();
         let block_json = serde_json::to_vec(block)?;
-        let tx_json = serde_json::to_vec(tx)?;
-        let receipt_json = serde_json::to_vec(receipt)?;
+        let tx_bytes = txs
+            .iter()
+            .map(|tx| Ok((tx.hash, serde_json::to_vec(tx)?)))
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let receipt_bytes = receipts
+            .iter()
+            .map(|receipt| Ok((receipt.tx_hash, serde_json::to_vec(receipt)?)))
+            .collect::<Result<Vec<_>, StorageError>>()?;
 
         let trees = (
             &self.accounts,
@@ -352,11 +359,15 @@ impl Storage {
                         slots.remove(&slot_key(address, slot)[..])?;
                     }
 
-                    // 2. Block, its hash index, transaction, and receipt.
+                    // 2. Block, its hash index, and every transaction + receipt.
                     blocks.insert(&block_number_be[..], block_json.clone())?;
                     block_hash_index.insert(block_hash.as_slice(), &block_number_be[..])?;
-                    txs.insert(tx.hash.as_slice(), tx_json.clone())?;
-                    receipts.insert(receipt.tx_hash.as_slice(), receipt_json.clone())?;
+                    for (hash, bytes) in &tx_bytes {
+                        txs.insert(hash.as_slice(), bytes.clone())?;
+                    }
+                    for (hash, bytes) in &receipt_bytes {
+                        receipts.insert(hash.as_slice(), bytes.clone())?;
+                    }
 
                     // 3. Advance the tip: a mined block always extends the chain.
                     meta.insert(META_LATEST_BLOCK, &block_number_be[..])?;
@@ -592,7 +603,14 @@ mod tests {
             logs: vec![],
         };
 
-        storage.commit_block(&diff, &block, &tx, &receipt).unwrap();
+        storage
+            .commit_block(
+                &diff,
+                &block,
+                std::slice::from_ref(&tx),
+                std::slice::from_ref(&receipt),
+            )
+            .unwrap();
 
         // Every write in the diff landed.
         assert_eq!(
